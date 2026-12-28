@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for considering a contribution to WP Site Connector.
+Thanks for considering a contribution to Eskandari Analytics Connector for MCP.
 
 ## Before opening a pull request
 

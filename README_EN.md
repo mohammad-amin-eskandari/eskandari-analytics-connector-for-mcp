@@ -60,15 +60,15 @@ When WooCommerce is active, the plugin adds product search/details and aggregate
 
 1. Download the latest release ZIP from the repository's **Releases** page.
 2. In WordPress, open **Plugins → Add New Plugin → Upload Plugin**.
-3. Upload the ZIP and activate **WP Site Connector – Analytics & MCP**.
-4. Open **Settings → Site Connector** to configure Google services and MCP.
+3. Upload the ZIP and activate **Eskandari Analytics Connector for MCP**.
+4. Open **Settings → Eskandari Analytics Connector for MCP** to configure Google services and MCP.
 
 ### Install from source
 
-Clone this repository into `wp-content/plugins/wp-site-connector`:
+Clone this repository into `wp-content/plugins/eskandari-analytics-connector-for-mcp`:
 
 ```bash
-git clone https://github.com/OWNER/wp-site-connector.git wp-site-connector
+git clone https://github.com/mohammad-amin-eskandari/eskandari-analytics-connector-for-mcp.git eskandari-analytics-connector-for-mcp
 ```
 
 Then activate it in **Plugins** in the WordPress admin area.
@@ -86,7 +86,7 @@ Before upgrading an existing installation, create a full database and files back
    https://YOUR-SITE.example/wp-admin/admin-post.php?action=epc_google_callback
    ```
 
-5. Enter the OAuth Client ID and Client Secret in **Settings → Site Connector**.
+5. Enter the OAuth Client ID and Client Secret in **Settings → Eskandari Analytics Connector for MCP**.
 6. Enter the numeric GA4 Property ID and the exact Search Console property URL.
 7. Save, authorize Google, and run the connection test.
 
@@ -94,7 +94,7 @@ The requested Google permissions are read-only. Google OAuth projects left in Te
 
 ## Connect an MCP client
 
-1. Open **Settings → Site Connector** in WordPress.
+1. Open **Settings → Eskandari Analytics Connector for MCP** in WordPress.
 2. Enable the MCP gateway and save settings.
 3. Select **Generate/rotate MCP token**. Copy the token immediately; it is shown only once.
 4. Configure the MCP client with the endpoint URL and this HTTP header:

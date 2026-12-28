@@ -1,10 +1,10 @@
 # MCP Client Setup
 
-WP Site Connector exposes a JSON-RPC 2.0 endpoint over authenticated HTTP POST.
+Eskandari Analytics Connector for MCP exposes a JSON-RPC 2.0 endpoint over authenticated HTTP POST.
 
 ## 1. Enable the endpoint and create a token
 
-1. In WordPress, open **Settings → Site Connector**.
+1. In WordPress, open **Settings → Eskandari Analytics Connector for MCP**.
 2. Enable the MCP gateway and save.
 3. Select **Generate/rotate MCP token**.
 4. Copy the generated token immediately. It is displayed once; WordPress stores only its SHA-256 hash.
