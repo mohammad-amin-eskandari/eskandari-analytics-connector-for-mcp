@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Eskandari Analytics Connector for MCP
  * Description: Connect Google Analytics 4, Search Console, and WordPress data to MCP clients.
- * Version: 1.5.1
+ * Version: 1.6.0
  * Author: Mohammad Amin Eskandari
  * Requires at least: 6.2
  * Requires PHP: 7.4
@@ -13,12 +13,12 @@
 
 if (!defined('ABSPATH')) { exit; }
 
-if (!defined('EACM_VERSION')) { define('EACM_VERSION', '1.5.1'); }
+if (!defined('EACM_VERSION')) { define('EACM_VERSION', '1.6.0'); }
 if (!defined('EACM_FILE')) { define('EACM_FILE', __FILE__); }
 if (!defined('EACM_DIR')) { define('EACM_DIR', plugin_dir_path(__FILE__)); }
 if (!defined('EACM_URL')) { define('EACM_URL', plugin_dir_url(__FILE__)); }
 if (!defined('EACM_OPTION')) { define('EACM_OPTION', 'eacm_settings'); }
-if (!defined('EACM_DB_VERSION')) { define('EACM_DB_VERSION', '1.5.0'); }
+if (!defined('EACM_DB_VERSION')) { define('EACM_DB_VERSION', '1.6.0'); }
 if (!defined('EACM_REST_NS')) { define('EACM_REST_NS', 'eacm/v1'); }
 if (!defined('EACM_LEGACY_REST_NS')) { define('EACM_LEGACY_REST_NS', 'epc/v1'); }
 if (!defined('EACM_PREVIOUS_REST_NS')) { define('EACM_PREVIOUS_REST_NS', 'site-connector/v1'); }
@@ -171,6 +171,7 @@ final class EACM_Plugin {
             rich_errors int(11) NOT NULL DEFAULT 0,
             rich_warnings int(11) NOT NULL DEFAULT 0,
             rich_json longtext NULL,
+            inspection_json longtext NULL,
             error varchar(255) NOT NULL DEFAULT '',
             inspected_at datetime NULL,
             created_at datetime NOT NULL,

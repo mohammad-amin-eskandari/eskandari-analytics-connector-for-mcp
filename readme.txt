@@ -4,7 +4,7 @@ Tags: analytics, google-analytics, search-console, mcp, woocommerce
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.5.1
+Stable tag: 1.6.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -15,9 +15,9 @@ Connect Google Analytics 4, Search Console, WordPress, and optional WooCommerce 
 Eskandari Analytics Connector for MCP helps site administrators connect Google Analytics 4 and Google Search Console, export site reports, optionally record consent-based visitor events, and expose selected WordPress data through an authenticated MCP endpoint.
 
 * Connect Google Analytics 4 and Google Search Console using administrator-configured OAuth 2.0 credentials and read-only scopes.
-* Export analytics, search performance, and optional WooCommerce reports as ZIP, CSV, and JSON.
-* Rebuild the Search Console Pages (indexing) report per coverage state (404, Crawled - currently not indexed, Discovered - currently not indexed, duplicates, noindex, redirects, ...) by inspecting URLs through the URL Inspection API, with sample URLs per state.
-* Report rich results (Product snippets, Merchant listings, Breadcrumbs, FAQ), submitted sitemaps, HTTPS health and Core Web Vitals (Chrome UX Report; optional Google API key).
+* Export analytics and Search Console performance across all supported search types, dimensions, data states, filters and scopes, plus index inspection, sitemap/property details, and optional WooCommerce reports as ZIP, CSV, JSON, and JSONL.
+* Rebuild a Pages-style URL status report per coverage state (404, Crawled - currently not indexed, Discovered - currently not indexed, duplicates, noindex, redirects, ...) by inspecting discovered URLs through the URL Inspection API; export all discovered candidates, including not-yet-inspected URLs.
+* Export complete saved URL Inspection responses and separate AMP, mobile usability, rich-result and referring-URL issue files; report submitted sitemaps, HTTPS health and Core Web Vitals (Chrome UX Report; optional Google API key).
 * Optionally record on-site interactions such as call clicks, inquiry clicks, WhatsApp clicks, and form submission attempts.
 * Attribute visits with UTM source, medium, campaign, landing path, referring domain, and a random session identifier.
 * Provide an authenticated MCP Streamable HTTP / JSON-RPC endpoint for compatible AI agents.
@@ -39,6 +39,14 @@ WooCommerce is required only for product and order reporting and order attributi
 
 == Changelog ==
 
+= 1.6.0 =
+* Expanded Search Analytics exports to all supported search types: web, image, video, news, Discover, Google News and webMultimodal, using only dimensions supported by each report type. Query-level exports are skipped where Google does not provide query breakdowns.
+* Added fresh daily and hourly data, branded classification, Generative AI scope reports, Search Appearance + page/query details, Search Console property details and expanded sitemap-index/child sitemap responses.
+* ZIP exports now include a discovered-URL queue (including never-inspected URLs), complete per-URL Inspection payloads, inspection result links, referring URLs, AMP issues, mobile usability issues and rich-result issues.
+* Increased the safe per-export URL inspection limit to 1,900 per property/day and the discovered URL queue capacity to 50,000 per sync; ZIP URL exports can include up to 250,000 rows. Old summary-only inspections are re-run to collect the full API response.
+* Added MCP tools for Search Console property details, sitemap details and paginated URL queue access; expanded Search Analytics dimensions, filters, scopes, data states and search types.
+* Added metadata placeholders for Search Console datasets that are unavailable for a property, and marked partial sources when a sub-report fails. Clarified Search Analytics row limits and UI-only reports that cannot be reproduced as exact API exports.
+
 = 1.5.1 =
 * Use get_sitemap_url() instead of a hardcoded sitemap path.
 
@@ -49,7 +57,7 @@ WooCommerce is required only for product and order reporting and order attributi
 * New: ZIP report now includes index status, rich results, Core Web Vitals, HTTPS, sitemaps, search appearance and search-type files; 480-day range option.
 * New MCP tools: search_console_index_summary, _index_urls, _index_scan, _inspect_url, _rich_results_summary, _sitemaps, _properties, _https_report, _core_web_vitals. search_console_report gains search_type, data_state and page/query filters.
 * Fix: Domain properties (sc-domain:example.com) could not be saved.
-* Fix: searchAppearance combined with another dimension is now rejected with a clear message instead of a Google API error.
+* Search Appearance can now be grouped with page/query dimensions for detailed exports; invalid type/dimension combinations are validated before calling Google.
 * Fix: report files are appended instead of re-read and rewritten for every chunk (large exports no longer exhaust memory).
 
 == Frequently Asked Questions ==
@@ -97,7 +105,7 @@ This plugin can communicate with Google only after an administrator configures G
 * Chrome UX Report API: only if an administrator saves a Google API key, the plugin sends the site origin and page URLs to Google to read public Core Web Vitals data.
 * Google OAuth 2.0: Used to authorize read-only access to the administrator-selected Google Analytics 4 and Search Console properties. The plugin sends the OAuth Client ID, authorization code, redirect URI, and token-exchange parameters to Google's OAuth endpoints.
 * Google Analytics Data API: Used to retrieve the GA4 reports requested by the administrator. The plugin sends report dimensions, metrics, date ranges, and the selected GA4 property identifier.
-* Google Search Console API: Used to retrieve search-performance reports requested by the administrator. The plugin sends the selected Search Console property, date range, and report dimensions.
+* Google Search Console API: Used to retrieve Search Analytics, property, sitemap and URL Inspection data requested by the administrator. The plugin sends the selected Search Console property, date ranges, report dimensions, filters and inspected URLs. The API does not expose every Search Console UI report.
 * Google service information: https://policies.google.com/privacy.
 
 The optional MCP endpoint runs on the site's own WordPress REST API. When the administrator connects an external AI client, the client sends authenticated requests to the site and receives the data allowed by the plugin settings. The WP Consent API integration is local and is used only to read the visitor's consent state.
@@ -125,6 +133,9 @@ The optional MCP endpoint runs on the site's own WordPress REST API. When the ad
 * Expanded readme documentation for privacy and external services.
 
 == Upgrade Notice ==
+
+= 1.6.0 =
+The Search Console reports and ZIP export are substantially expanded. Existing stored URL Inspection data remains available; complete raw details are stored from new inspections onward. The first comprehensive export may inspect up to 1,900 queued URLs under Google's daily per-property quota.
 
 = 1.4.0 =
 This release introduces a new plugin slug and namespaced storage. Existing settings, Google credentials, MCP tokens, database records, and legacy MCP routes are retained during migration.

@@ -23,7 +23,7 @@ class EACM_Admin {
     }
 
     public function menu() {
-        add_options_page('Eskandari Analytics Connector for MCP', 'Eskandari Analytics', 'manage_options', EACM_ADMIN_PAGE, array($this, 'render'));
+        add_options_page('Eskandari Analytics Connector for MCP', 'Eskandari Analytics Connector for MCP', 'manage_options', EACM_ADMIN_PAGE, array($this, 'render'));
     }
 
     public function assets($hook) {
@@ -142,10 +142,10 @@ class EACM_Admin {
         ?>
             <div class="eacm-panel eacm-index-panel">
                 <h2>۶. وضعیت ایندکس، ریچ‌ریزالت، HTTPS و Core Web Vitals</h2>
-                <p class="description">API رسمی سرچ کنسول گزارش‌های «Pages / Core Web Vitals / HTTPS / Rich results» را مستقیم نمی‌دهد. این بخش همان آمار را با بررسی تک‌تک URLها (URL Inspection API)، سایت‌مپ‌ها و Chrome UX Report بازسازی می‌کند. نتایج در پایگاه داده سایت ذخیره می‌شود تا سقف روزانه گوگل (حدود ۲۰۰۰ بررسی) مشکلی ایجاد نکند.</p>
+                <p class="description">API رسمی، گزارش Pages و برخی گزارش‌های تجربه/امنیت را به‌صورت یکجا ارائه نمی‌کند. این افزونه وضعیت URLها را با URL Inspection و سایت‌مپ‌ها بازسازی می‌کند و پاسخ کامل بازرسی، Canonical، وضعیت خزش، AMP، موبایل، Rich Results و referring URLها را ذخیره می‌کند. سهمیه امن این نسخه حداکثر ۱۹۰۰ بررسی URL در روز برای هر Property است؛ نتایج ذخیره می‌شوند و در نوبت‌های بعدی ادامه پیدا می‌کنند.</p>
                 <div class="eacm-status-grid">
                     <div class="eacm-status-card"><span>URL در فهرست</span><strong><?php echo esc_html(number_format_i18n($q['total_urls'])); ?></strong><small>سایت‌مپ + سرچ کنسول + محتوای وردپرس</small></div>
-                    <div class="eacm-status-card"><span>بررسی‌شده</span><strong><?php echo esc_html(number_format_i18n($q['inspected_ok'])); ?></strong><small>بررسی‌نشده: <?php echo esc_html(number_format_i18n($q['never_inspected'])); ?> · خطا: <?php echo esc_html(number_format_i18n($q['inspection_failed'])); ?></small></div>
+                    <div class="eacm-status-card"><span>بررسی‌شده</span><strong><?php echo esc_html(number_format_i18n($q['inspected_ok'])); ?></strong><small>بررسی‌نشده: <?php echo esc_html(number_format_i18n($q['never_inspected'])); ?> · خطا: <?php echo esc_html(number_format_i18n($q['inspection_failed'])); ?> · نیازمند دریافت جزئیات کامل: <?php echo esc_html(number_format_i18n(isset($q['missing_full_response']) ? $q['missing_full_response'] : 0)); ?></small></div>
                     <div class="eacm-status-card"><span>سهمیه امروز</span><strong><?php echo esc_html(number_format_i18n($q['quota_used_today'])); ?> / ۲٬۰۰۰</strong><small>ریست روزانه به وقت پاسیفیک</small></div>
                 </div>
                 <div class="eacm-actions">
@@ -210,7 +210,7 @@ class EACM_Admin {
         $mcp_endpoint = rest_url(EACM_REST_NS . '/mcp');
         ?>
         <div class="wrap eacm-wrap">
-            <div class="eacm-header"><div><span class="eacm-kicker">ANALYTICS CONNECTOR · ANALYTICS + MCP</span><h1>اتصال و گزارش‌گیری سایت <small>نسخه <?php echo esc_html(EACM_VERSION); ?></small></h1><p>اتصال GA4، Search Console و ایجنت‌های هوش مصنوعی از طریق MCP امن</p></div><div class="eacm-header-mark">SC</div></div>
+            <div class="eacm-header"><div><span class="eacm-kicker">ESKANDARI ANALYTICS CONNECTOR · ANALYTICS + MCP</span><h1>اتصال و گزارش‌گیری سایت <small>نسخه <?php echo esc_html(EACM_VERSION); ?></small></h1><p>اتصال GA4، Search Console و ایجنت‌های هوش مصنوعی از طریق MCP امن</p></div><div class="eacm-header-mark">SC</div></div>
             <?php if ($notice) : ?><div class="notice notice-<?php echo esc_attr($notice_type); ?> is-dismissible"><p><?php echo esc_html($notice); ?></p></div><?php endif; ?>
             <div class="eacm-status-grid">
                 <div class="eacm-status-card"><span>Google Analytics + Search Console</span><?php echo $this->status_badge($google_ok); ?><small>OAuth 2.0 · Read Only</small></div>
@@ -291,8 +291,8 @@ class EACM_Admin {
 
             <div class="eacm-panel eacm-export-panel">
                 <h2>۷. تهیه گزارش مخصوص ChatGPT</h2>
-                <p>گزارش ZIP شامل CSV و JSON برای داده‌های GA4، Search Console و رویدادهای سایت ساخته می‌شود؛ در صورت فعال‌بودن WooCommerce، گزارش فروش نیز به آن اضافه می‌شود. اطلاعات شخصی مشتریان در خروجی قرار نمی‌گیرد.</p>
-                <div class="eacm-export-controls"><label for="eacm-days"><strong>بازه گزارش</strong><select id="eacm-days"><option value="480">۴۸۰ روز (حدود ۱۶ ماه، حداکثر داده سرچ کنسول)</option><option value="365" selected>۳۶۵ روز کامل اخیر (تا دیروز)</option><option value="90">۹۰ روز</option><option value="30">۳۰ روز</option><option value="7">۷ روز</option></select></label><label for="eacm-inspect-limit"><strong>بررسی ایندکس URLها در گزارش</strong><select id="eacm-inspect-limit"><option value="0">فقط نتایج ذخیره‌شده</option><option value="200" selected>تا ۲۰۰ URL جدید</option><option value="500">تا ۵۰۰ URL جدید</option><option value="1000">تا ۱۰۰۰ URL جدید</option></select></label><button type="button" class="button button-primary button-hero" id="eacm-export-start">ساخت گزارش ZIP</button></div>
+                <p>گزارش ZIP شامل گزارش‌های تفصیلی Search Console (کلمات، صفحات، دستگاه، کشور، نوع جستجو، Search Appearance، داده ساعتی، Generative AI، branded classification، Property و Sitemap)، فهرست همه URLهای کشف‌شده و جزئیات خطاهای URL Inspection است. داده‌های GA4، رویدادهای سایت و در صورت فعال‌بودن WooCommerce، گزارش فروش نیز اضافه می‌شوند. اطلاعات شخصی مشتریان در خروجی قرار نمی‌گیرد.</p>
+                <div class="eacm-export-controls"><label for="eacm-days"><strong>بازه گزارش</strong><select id="eacm-days"><option value="480">۴۸۰ روز (حدود ۱۶ ماه، حداکثر داده سرچ کنسول)</option><option value="365" selected>۳۶۵ روز کامل اخیر (تا دیروز)</option><option value="90">۹۰ روز</option><option value="30">۳۰ روز</option><option value="7">۷ روز</option></select></label><label for="eacm-inspect-limit"><strong>بررسی ایندکس URLها در گزارش</strong><select id="eacm-inspect-limit"><option value="0">فقط نتایج ذخیره‌شده</option><option value="200">تا ۲۰۰ بازرسی URL</option><option value="500">تا ۵۰۰ بازرسی URL</option><option value="1000">تا ۱۰۰۰ بازرسی URL</option><option value="1900" selected>تا ۱۹۰۰ بازرسی URL (سقف امن روزانه)</option></select></label><button type="button" class="button button-primary button-hero" id="eacm-export-start">ساخت گزارش ZIP</button></div>
                 <div id="eacm-export-status" class="eacm-export-status" hidden>
                     <div class="eacm-progress"><span id="eacm-progress-bar"></span></div>
                     <div class="eacm-progress-meta"><strong id="eacm-progress-text">۰٪</strong><span id="eacm-progress-message">آماده‌سازی...</span></div>
@@ -300,7 +300,7 @@ class EACM_Admin {
                     <a id="eacm-download" class="button button-primary" href="#" hidden>دانلود گزارش ZIP</a>
                     <button type="button" class="button button-link-delete" id="eacm-export-cancel">لغو گزارش</button>
                 </div>
-                <p class="description">برای تکمیل گزارش، صفحه را باز نگه دارید. اگر محدودیت زمان هاست فعال باشد، گزارش را در بازه‌های ۹۰ روزه بسازید.</p>
+                <p class="description">برای تکمیل گزارش، صفحه را باز نگه دارید. URLهای بیشتر از سهمیه روزانه در صف باقی می‌مانند و در اجرای روزهای بعد قابل بررسی‌اند. فایل index_queue_urls.csv تمام URLهای کشف‌شده را، حتی اگر هنوز بررسی نشده باشند، فهرست می‌کند. گزارش Performance گوگل ممکن است به‌علت محدودیت API و ناشناس‌سازی Queryها همه ردیف‌های پنل را برنگرداند.</p>
             </div>
 
             <div class="eacm-panel">

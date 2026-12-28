@@ -7,7 +7,7 @@ if (!defined('ABSPATH')) { exit; }
  * Google does not expose the Search Console "Pages", "Core Web Vitals", "HTTPS" and
  * "Rich results" reports through any API. This class rebuilds them from the data that IS
  * available:
- *   - URL Inspection API (per URL: coverage state, canonical, robots, fetch state, rich results)
+ *   - URL Inspection API (per URL: coverage state, canonical, robots, fetch state, AMP/mobile issues, referring URLs and rich results)
  *   - Sitemaps API (submitted sitemaps, errors and warnings)
  *   - Chrome UX Report API (real-user Core Web Vitals; requires an API key)
  * Every inspected URL is stored in a local table so results survive the daily API quota.
@@ -15,7 +15,7 @@ if (!defined('ABSPATH')) { exit; }
 class EACM_Index {
     const DAILY_QUOTA_SAFE = 1900;   // Google allows 2,000 inspections / day / property.
     const CRUX_ENDPOINT = 'https://chromeuxreport.googleapis.com/v1/records:queryRecord';
-    const MAX_URLS = 30000;
+    const MAX_URLS = 50000;
 
     private $google;
 
@@ -88,7 +88,7 @@ class EACM_Index {
         return isset($map[$key]) ? $map[$key] : (string) $state;
     }
 
-    /** Parse the JSON returned by urlInspection/index:inspect into a flat row. */
+    /** Parse URL Inspection while preserving the complete official response for detailed exports. */
     public static function parse_inspection($json) {
         $r = isset($json['inspectionResult']) && is_array($json['inspectionResult']) ? $json['inspectionResult'] : array();
         $idx = isset($r['indexStatusResult']) && is_array($r['indexStatusResult']) ? $r['indexStatusResult'] : array();
@@ -132,7 +132,11 @@ class EACM_Index {
             'rich_verdict' => isset($rich['verdict']) ? (string) $rich['verdict'] : '',
             'rich_errors' => $errors,
             'rich_warnings' => $warnings,
-            'rich_json' => $rich_compact ? wp_json_encode($rich_compact, JSON_UNESCAPED_UNICODE) : '',
+            'rich_json' => $rich_compact ? wp_json_encode($rich_compact, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) : '',
+            'inspection_json' => wp_json_encode(array(
+                'inspectionResultLink' => isset($json['inspectionResultLink']) ? $json['inspectionResultLink'] : '',
+                'inspectionResult' => $r,
+            ), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
         );
     }
 
@@ -272,7 +276,7 @@ class EACM_Index {
     }
 
     private function read_sitemap($location, &$urls, &$files_left, $depth, &$notes) {
-        if ($files_left <= 0 || $depth > 3) { return; }
+        if ($files_left <= 0 || $depth > 5) { return; }
         $files_left--;
         $response = wp_remote_get($location, array('timeout' => 20, 'redirection' => 3, 'headers' => array('Accept' => 'application/xml,text/xml,*/*')));
         if (is_wp_error($response)) { $notes[] = 'خواندن سایت‌مپ ناموفق: ' . $location . ' (' . $response->get_error_message() . ')'; return; }
@@ -281,10 +285,16 @@ class EACM_Index {
         $parsed = self::parse_sitemap_xml(wp_remote_retrieve_body($response));
         if ($parsed['type'] === 'invalid') { $notes[] = 'سایت‌مپ XML معتبر نیست: ' . $location; return; }
         if ($parsed['type'] === 'index') {
-            foreach ($parsed['locs'] as $child) { $this->read_sitemap($child, $urls, $files_left, $depth + 1, $notes); }
+            foreach ($parsed['locs'] as $child) {
+                if ($files_left <= 0 || count($urls) >= self::MAX_URLS) { break; }
+                $this->read_sitemap($child, $urls, $files_left, $depth + 1, $notes);
+            }
             return;
         }
-        foreach ($parsed['locs'] as $loc) { $this->add_candidate($urls, $loc, 'sitemap', true); }
+        foreach ($parsed['locs'] as $loc) {
+            if (count($urls) >= self::MAX_URLS) { break; }
+            $this->add_candidate($urls, $loc, 'sitemap', true);
+        }
     }
 
     /**
@@ -303,13 +313,19 @@ class EACM_Index {
         if (is_wp_error($sm)) { $notes[] = 'فهرست سایت‌مپ‌ها از Search Console دریافت نشد: ' . $sm->get_error_message(); }
         elseif (!empty($sm['sitemap'])) { foreach ($sm['sitemap'] as $item) { if (!empty($item['path'])) { $paths[] = $item['path']; } } }
         if (!$paths) { $paths = array_filter(array(home_url('/sitemap_index.xml'), get_sitemap_url('index'), home_url('/sitemap.xml'))); $notes[] = 'سایت‌مپی در Search Console ثبت نشده؛ آدرس‌های پیش‌فرض آزمایش شدند.'; }
-        $files_left = 60;
-        foreach (array_unique($paths) as $path) { $this->read_sitemap($path, $urls, $files_left, 0, $notes); }
+        $files_left = 250;
+        foreach (array_unique($paths) as $path) {
+            if (count($urls) >= self::MAX_URLS) { $notes[] = 'فهرست URL به سقف ۵۰٬۰۰۰ مورد در هر همگام‌سازی رسید.'; break; }
+            if ($files_left <= 0) { $notes[] = 'خواندن سایت‌مپ‌ها به سقف ۲۵۰ فایل در هر همگام‌سازی رسید.'; break; }
+            $this->read_sitemap($path, $urls, $files_left, 0, $notes);
+        }
         $counts['sitemap'] = count($urls);
 
         if ($include_gsc) {
-            $to = gmdate('Y-m-d', time() - 3 * DAY_IN_SECONDS);
-            $from = gmdate('Y-m-d', time() - 93 * DAY_IN_SECONDS);
+            $gsc_tz = new DateTimeZone('America/Los_Angeles');
+            $gsc_now = new DateTimeImmutable('now', $gsc_tz);
+            $to = $gsc_now->modify('-3 days')->format('Y-m-d');
+            $from = $gsc_now->modify('-93 days')->format('Y-m-d');
             $gsc = $this->google->run_gsc_query(array('page'), $from, $to, 5000);
             if (is_wp_error($gsc)) { $notes[] = 'صفحات Search Console دریافت نشد: ' . $gsc->get_error_message(); }
             else { $before = count($urls); foreach ($gsc['rows'] as $row) { if (!empty($row['page'])) { $this->add_candidate($urls, $row['page'], 'gsc', false); } } $counts['gsc'] = count($urls) - $before; }
@@ -319,12 +335,12 @@ class EACM_Index {
             $before = count($urls);
             $types = array_values(array_filter(array('page', 'post', 'product'), 'post_type_exists'));
             if ($types) {
-                $ids = get_posts(array('post_type' => $types, 'post_status' => 'publish', 'posts_per_page' => 5000, 'fields' => 'ids', 'orderby' => 'modified', 'order' => 'DESC', 'no_found_rows' => true, 'suppress_filters' => true));
+                $ids = get_posts(array('post_type' => $types, 'post_status' => 'publish', 'posts_per_page' => 20000, 'fields' => 'ids', 'orderby' => 'modified', 'order' => 'DESC', 'no_found_rows' => true, 'suppress_filters' => true));
                 foreach ($ids as $id) { $link = get_permalink($id); if ($link) { $this->add_candidate($urls, $link, 'wp', false); } }
             }
             foreach (array('product_cat', 'category') as $tax) {
                 if (!taxonomy_exists($tax)) { continue; }
-                $terms = get_terms(array('taxonomy' => $tax, 'hide_empty' => true, 'number' => 2000, 'fields' => 'ids'));
+                $terms = get_terms(array('taxonomy' => $tax, 'hide_empty' => true, 'number' => 10000, 'fields' => 'ids'));
                 if (is_wp_error($terms)) { continue; }
                 foreach ($terms as $term_id) { $link = get_term_link((int) $term_id, $tax); if (!is_wp_error($link)) { $this->add_candidate($urls, $link, 'wp', false); } }
             }
@@ -381,10 +397,12 @@ class EACM_Index {
         if ($remaining_quota <= 0) { return array('processed' => 0, 'errors' => 0, 'quota_hit' => true, 'pending' => $this->pending_count($ttl_days, $only_new), 'message' => 'سهمیه روزانه URL Inspection (حدود ۲۰۰۰ در روز) تمام شده است؛ فردا ادامه دهید.'); }
         $limit = min($limit, $remaining_quota);
         $cutoff = gmdate('Y-m-d H:i:s', time() - $ttl_days * DAY_IN_SECONDS);
-        $where = $only_new ? 'inspected_at IS NULL' : '(inspected_at IS NULL OR inspected_at < %s)';
+        // Older plugin versions stored a compact summary only. Re-inspect those rows once
+        // so version 1.6.0 can preserve the complete URL Inspection API response.
+        $where = $only_new ? 'inspected_at IS NULL' : "(inspected_at IS NULL OR inspected_at < %s OR ((inspection_json IS NULL OR inspection_json = '') AND error = ''))";
         $sql = $only_new
             ? $wpdb->prepare("SELECT id, url FROM %i WHERE $where ORDER BY in_sitemap DESC, id ASC LIMIT %d", $table, $limit)
-            : $wpdb->prepare("SELECT id, url FROM %i WHERE $where ORDER BY (inspected_at IS NULL) DESC, in_sitemap DESC, id ASC LIMIT %d", $table, $cutoff, $limit);
+            : $wpdb->prepare("SELECT id, url FROM %i WHERE $where ORDER BY (inspection_json IS NULL OR inspection_json = '') DESC, (inspected_at IS NULL) DESC, in_sitemap DESC, id ASC LIMIT %d", $table, $cutoff, $limit);
         $rows = $wpdb->get_results($sql, ARRAY_A);
         $start = microtime(true); $processed = 0; $errors = 0; $quota_hit = false; $fatal = '';
         foreach ((array) $rows as $row) {
@@ -414,7 +432,7 @@ class EACM_Index {
         global $wpdb;
         if ($only_new) { return (int) $wpdb->get_var($wpdb->prepare('SELECT COUNT(*) FROM %i WHERE inspected_at IS NULL', self::table())); }
         $cutoff = gmdate('Y-m-d H:i:s', time() - max(1, (int) $ttl_days) * DAY_IN_SECONDS);
-        return (int) $wpdb->get_var($wpdb->prepare('SELECT COUNT(*) FROM %i WHERE inspected_at IS NULL OR inspected_at < %s', self::table(), $cutoff));
+        return (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM %i WHERE inspected_at IS NULL OR inspected_at < %s OR ((inspection_json IS NULL OR inspection_json = '') AND error = '')", self::table(), $cutoff));
     }
 
     /** Inspect one URL immediately (also refreshes the stored row). */
@@ -438,7 +456,8 @@ class EACM_Index {
         $parsed['url'] = $url;
         $parsed['coverage_label_fa'] = self::state_label($parsed['coverage_state']);
         $parsed['rich_results'] = $parsed['rich_json'] ? json_decode($parsed['rich_json'], true) : array();
-        unset($parsed['rich_json']);
+        $parsed['inspection_details'] = $parsed['inspection_json'] ? json_decode($parsed['inspection_json'], true) : array();
+        unset($parsed['rich_json'], $parsed['inspection_json']);
         return $parsed;
     }
 
@@ -456,7 +475,7 @@ class EACM_Index {
         $last = $wpdb->get_var($wpdb->prepare('SELECT MAX(inspected_at) FROM %i', $table));
         $out = array(
             'property' => $this->property(),
-            'queue' => array('total_urls' => $total, 'inspected_ok' => $inspected, 'inspection_failed' => $failed, 'never_inspected' => (int) $wpdb->get_var($wpdb->prepare('SELECT COUNT(*) FROM %i WHERE inspected_at IS NULL', $table)), 'last_inspected_utc' => $last, 'quota_used_today' => $this->quota_used(), 'daily_quota_limit' => 2000),
+            'queue' => array('total_urls' => $total, 'inspected_ok' => $inspected, 'inspection_failed' => $failed, 'never_inspected' => (int) $wpdb->get_var($wpdb->prepare('SELECT COUNT(*) FROM %i WHERE inspected_at IS NULL', $table)), 'missing_full_response' => (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM %i WHERE inspected_at IS NOT NULL AND error = '' AND (inspection_json IS NULL OR inspection_json = '')", $table)), 'last_inspected_utc' => $last, 'quota_used_today' => $this->quota_used(), 'daily_quota_limit' => 2000),
             'indexed_vs_not' => array(), 'by_coverage_state' => array(), 'by_page_fetch_state' => array(), 'by_robots_txt_state' => array(), 'by_indexing_state' => array(),
             'canonical' => array(), 'sitemap_cross_check' => array(), 'crawl_freshness' => array(), 'mobile_usability' => array(),
         );
@@ -556,26 +575,68 @@ class EACM_Index {
         global $wpdb;
         $table = self::table();
         $limit = max(1, min(250, isset($args['limit']) ? (int) $args['limit'] : 50));
-        $page = max(1, min(1000, isset($args['page']) ? (int) $args['page'] : 1));
+        $page = max(1, min(2000, isset($args['page']) ? (int) $args['page'] : 1));
         $where = array("inspected_at IS NOT NULL", "error = ''"); $params = array();
         if (!empty($args['coverage_state'])) { $where[] = 'coverage_state LIKE %s'; $params[] = '%' . $wpdb->esc_like(sanitize_text_field($args['coverage_state'])) . '%'; }
-        if (!empty($args['verdict']) && in_array($args['verdict'], array('PASS', 'NEUTRAL', 'FAIL', 'PARTIAL', 'VERDICT_UNSPECIFIED'), true)) { $where[] = 'verdict = %s'; $params[] = $args['verdict']; }
+        if (!empty($args['verdict']) && in_array($args['verdict'], array('PASS','NEUTRAL','FAIL','PARTIAL','VERDICT_UNSPECIFIED'), true)) { $where[] = 'verdict = %s'; $params[] = $args['verdict']; }
         if (isset($args['in_sitemap']) && $args['in_sitemap'] !== '') { $where[] = 'in_sitemap = %d'; $params[] = !empty($args['in_sitemap']) ? 1 : 0; }
+        foreach (array('page_fetch_state' => 'page_fetch_state', 'robots_txt_state' => 'robots_txt_state', 'indexing_state' => 'indexing_state', 'amp_verdict' => 'amp_verdict', 'mobile_verdict' => 'mobile_verdict') as $arg => $column) {
+            if (!empty($args[$arg])) { $where[] = $column . ' LIKE %s'; $params[] = '%' . $wpdb->esc_like(sanitize_text_field($args[$arg])) . '%'; }
+        }
         if (!empty($args['rich_type'])) { $where[] = 'rich_json LIKE %s'; $params[] = '%' . $wpdb->esc_like('"t":"' . sanitize_text_field($args['rich_type'])) . '%'; }
         if (!empty($args['rich_errors_only'])) { $where[] = 'rich_errors > 0'; }
+        if (!empty($args['rich_warnings_only'])) { $where[] = 'rich_warnings > 0'; }
         if (!empty($args['url_contains'])) { $where[] = 'url LIKE %s'; $params[] = '%' . $wpdb->esc_like(sanitize_text_field($args['url_contains'])) . '%'; }
         $clause = implode(' AND ', $where);
         $count_sql = "SELECT COUNT(*) FROM %i WHERE $clause";
         $total = (int) $wpdb->get_var($wpdb->prepare($count_sql, array_merge(array($table), $params)));
-        $sql = "SELECT url, verdict, coverage_state, page_fetch_state, robots_txt_state, indexing_state, google_canonical, user_canonical, last_crawl_time, in_sitemap, rich_verdict, rich_errors, rich_warnings, inspected_at FROM %i WHERE $clause ORDER BY id ASC LIMIT %d OFFSET %d";
+        $sql = "SELECT url, source, verdict, coverage_state, page_fetch_state, robots_txt_state, indexing_state, google_canonical, user_canonical, last_crawl_time, crawled_as, sitemaps, in_sitemap, mobile_verdict, amp_verdict, rich_verdict, rich_errors, rich_warnings, inspected_at, error" . (!empty($args['include_details']) ? ', inspection_json' : '') . " FROM %i WHERE $clause ORDER BY id ASC LIMIT %d OFFSET %d";
         $rows = $wpdb->get_results($wpdb->prepare($sql, array_merge(array($table), $params, array($limit, ($page - 1) * $limit))), ARRAY_A);
-        return array('items' => $rows ? $rows : array(), 'count' => $rows ? count($rows) : 0, 'total_matching' => $total, 'page' => $page, 'limit' => $limit, 'truncated' => $total > $page * $limit);
+        if (!empty($args['include_details']) && $rows) {
+            foreach ($rows as &$row) { $row['inspection_details'] = !empty($row['inspection_json']) ? json_decode($row['inspection_json'], true) : array(); unset($row['inspection_json']); }
+            unset($row);
+        }
+        return array('items' => $rows ? $rows : array(), 'count' => $rows ? count($rows) : 0, 'total_matching' => $total, 'page' => $page, 'limit' => $limit, 'truncated' => $total > $page * $limit, 'details_included' => !empty($args['include_details']));
+    }
+
+    /** List every discovered candidate URL, including pages not inspected yet. */
+    public function queue_urls($args) {
+        global $wpdb;
+        $table = self::table();
+        $limit = max(1, min(250, isset($args['limit']) ? (int) $args['limit'] : 100));
+        $page = max(1, min(2000, isset($args['page']) ? (int) $args['page'] : 1));
+        $where = array('1=1'); $params = array();
+        if (!empty($args['source']) && in_array($args['source'], array('sitemap','gsc','wp','manual'), true)) { $where[] = 'source = %s'; $params[] = $args['source']; }
+        if (isset($args['in_sitemap']) && $args['in_sitemap'] !== '') { $where[] = 'in_sitemap = %d'; $params[] = !empty($args['in_sitemap']) ? 1 : 0; }
+        if (isset($args['inspection_status']) && in_array($args['inspection_status'], array('inspected','pending','failed'), true)) {
+            if ($args['inspection_status'] === 'pending') { $where[] = 'inspected_at IS NULL'; }
+            elseif ($args['inspection_status'] === 'failed') { $where[] = "error <> ''"; }
+            else { $where[] = "inspected_at IS NOT NULL AND error = ''"; }
+        }
+        if (!empty($args['verdict']) && in_array($args['verdict'], array('PASS','NEUTRAL','FAIL','PARTIAL','VERDICT_UNSPECIFIED'), true)) { $where[] = 'verdict = %s'; $params[] = $args['verdict']; }
+        if (!empty($args['coverage_state'])) { $where[] = 'coverage_state LIKE %s'; $params[] = '%' . $wpdb->esc_like(sanitize_text_field($args['coverage_state'])) . '%'; }
+        if (!empty($args['url_contains'])) { $where[] = 'url LIKE %s'; $params[] = '%' . $wpdb->esc_like(sanitize_text_field($args['url_contains'])) . '%'; }
+        $clause = implode(' AND ', $where);
+        $total = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM %i WHERE $clause", array_merge(array($table), $params)));
+        $sql = "SELECT url, source, in_sitemap, inspected_at, verdict, coverage_state, page_fetch_state, robots_txt_state, indexing_state, google_canonical, user_canonical, last_crawl_time, mobile_verdict, amp_verdict, rich_verdict, rich_errors, rich_warnings, error" . (!empty($args['include_details']) ? ', inspection_json' : '') . " FROM %i WHERE $clause ORDER BY in_sitemap DESC, id ASC LIMIT %d OFFSET %d";
+        $rows = $wpdb->get_results($wpdb->prepare($sql, array_merge(array($table), $params, array($limit, ($page - 1) * $limit))), ARRAY_A);
+        if (!empty($args['include_details']) && $rows) {
+            foreach ($rows as &$row) { $row['inspection_details'] = !empty($row['inspection_json']) ? json_decode($row['inspection_json'], true) : array(); unset($row['inspection_json']); }
+            unset($row);
+        }
+        return array('items' => $rows ? $rows : array(), 'count' => $rows ? count($rows) : 0, 'total_matching' => $total, 'page' => $page, 'limit' => $limit, 'truncated' => $total > $page * $limit, 'details_included' => !empty($args['include_details']), 'scope_note' => 'این فهرست URLهای کشف‌شده از سایت‌مپ، Performance سرچ کنسول و محتوای منتشرشده وردپرس را نشان می‌دهد؛ لزوماً تمام URLهای شناخته‌شده گوگل نیست.');
     }
 
     /** All stored rows, streamed in chunks, for CSV export. */
     public function export_rows($offset, $limit) {
         global $wpdb;
-        return $wpdb->get_results($wpdb->prepare("SELECT url, source, in_sitemap, verdict, coverage_state, page_fetch_state, robots_txt_state, indexing_state, google_canonical, user_canonical, last_crawl_time, crawled_as, sitemaps, mobile_verdict, amp_verdict, rich_verdict, rich_errors, rich_warnings, inspected_at, error FROM %i ORDER BY id ASC LIMIT %d OFFSET %d", self::table(), (int) $limit, (int) $offset), ARRAY_A);
+        return $wpdb->get_results($wpdb->prepare("SELECT url, source, in_sitemap, verdict, coverage_state, page_fetch_state, robots_txt_state, indexing_state, google_canonical, user_canonical, last_crawl_time, crawled_as, sitemaps, mobile_verdict, amp_verdict, rich_verdict, rich_errors, rich_warnings, inspected_at, error, inspection_json FROM %i ORDER BY id ASC LIMIT %d OFFSET %d", self::table(), (int) $limit, (int) $offset), ARRAY_A);
+    }
+
+    /** All queue rows, including never-inspected URLs, streamed in chunks for the export ZIP. */
+    public function export_queue_rows($offset, $limit) {
+        global $wpdb;
+        return $wpdb->get_results($wpdb->prepare("SELECT url, source, in_sitemap, inspected_at, verdict, coverage_state, page_fetch_state, robots_txt_state, indexing_state, google_canonical, user_canonical, last_crawl_time, mobile_verdict, amp_verdict, rich_verdict, rich_errors, rich_warnings, error FROM %i ORDER BY in_sitemap DESC, id ASC LIMIT %d OFFSET %d", self::table(), (int) $limit, (int) $offset), ARRAY_A);
     }
 
     public function reset_queue() {
@@ -587,8 +648,8 @@ class EACM_Index {
     /* Live reports: sitemaps, HTTPS, Core Web Vitals                      */
     /* ------------------------------------------------------------------ */
 
-    public function sitemaps_report() {
-        $data = $this->google->list_sitemaps();
+    public function sitemaps_report($sitemap_index = '') {
+        $data = $this->google->list_sitemaps($sitemap_index);
         if (is_wp_error($data)) { return $data; }
         $items = array();
         foreach ((isset($data['sitemap']) ? $data['sitemap'] : array()) as $s) {
@@ -605,6 +666,19 @@ class EACM_Index {
         return array('sitemaps' => $items, 'count' => count($items), 'note' => 'گوگل شمارش «indexed» سایت‌مپ‌ها را دیگر به‌طور مطمئن برنمی‌گرداند؛ برای وضعیت ایندکس از گزارش بررسی URL استفاده کنید.');
     }
 
+    public function sitemap_details_report($path, $sitemap_index = '') {
+        $path = esc_url_raw(trim((string) $path));
+        if (!$path) { return new WP_Error('eacm_gsc_sitemap', 'آدرس سایت‌مپ معتبر نیست.'); }
+        $details = $this->google->get_sitemap($path, $sitemap_index);
+        if (is_wp_error($details)) { return $details; }
+        $children = array();
+        if (!empty($details['isSitemapsIndex'])) {
+            $child_data = $this->google->list_sitemaps($path);
+            if (!is_wp_error($child_data)) { $children = isset($child_data['sitemap']) && is_array($child_data['sitemap']) ? $child_data['sitemap'] : array(); }
+        }
+        return array('sitemap' => $details, 'children' => $children, 'children_count' => count($children));
+    }
+
     public function properties_report() {
         $data = $this->google->list_sites();
         if (is_wp_error($data)) { return $data; }
@@ -612,7 +686,8 @@ class EACM_Index {
         foreach ((isset($data['siteEntry']) ? $data['siteEntry'] : array()) as $e) { $items[] = array('site_url' => isset($e['siteUrl']) ? $e['siteUrl'] : '', 'permission' => isset($e['permissionLevel']) ? $e['permissionLevel'] : ''); }
         $configured = $this->property();
         $match = false; foreach ($items as $i) { if ($i['site_url'] === $configured) { $match = true; } }
-        return array('configured_property' => $configured, 'configured_property_found' => $match, 'properties' => $items, 'hint' => $match ? '' : 'Property واردشده دقیقاً با هیچ‌کدام از Propertyهای حساب مطابقت ندارد. برای Domain property از قالب sc-domain:example.com و برای URL-prefix از آدرس کامل با اسلش پایانی استفاده کنید.');
+        $details = $configured ? $this->google->get_site($configured) : new WP_Error('eacm_gsc_site', 'Property تنظیم نشده است.');
+        return array('configured_property' => $configured, 'configured_property_found' => $match, 'configured_property_details' => is_wp_error($details) ? array('error' => $details->get_error_message()) : $details, 'properties' => $items, 'hint' => $match ? '' : 'Property واردشده دقیقاً با هیچ‌کدام از Propertyهای حساب مطابقت ندارد. برای Domain property از قالب sc-domain:example.com و برای URL-prefix از آدرس کامل با اسلش پایانی استفاده کنید.');
     }
 
     public function https_report() {

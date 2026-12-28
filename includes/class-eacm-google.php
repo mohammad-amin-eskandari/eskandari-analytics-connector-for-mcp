@@ -170,45 +170,162 @@ class EACM_Google {
 
     /**
      * Search Analytics query.
-     * $opts: searchType (web|image|video|news|discover|googleNews), dataState (final|all),
-     *        filters (array of array(dimension, operator, expression)).
-     * Note: "searchAppearance" cannot be combined with other dimensions in the API.
+     * Supports the current API dimensions, type/scope/dataState, aggregation, filters and pagination.
+     * Google may still omit low-volume/anonymized rows and only returns its highest-ranked rows.
      */
-    public function run_gsc_query($dimensions, $from, $to, $max_rows = 100000, $opts = array()) {
+    public function run_gsc_query($dimensions, $from, $to, $max_rows = 50000, $opts = array()) {
         $s = EACM_Security::settings();
         $site = isset($s['gsc_site_url']) ? trim($s['gsc_site_url']) : '';
         if (!$site) { return new WP_Error('eacm_gsc_site', 'آدرس Property در Search Console وارد نشده است.'); }
-        $dimensions = array_values($dimensions);
-        if (in_array('searchAppearance', $dimensions, true) && count($dimensions) > 1) {
-            return new WP_Error('eacm_gsc_dimensions', 'بعد searchAppearance را فقط می‌توان به‌تنهایی درخواست کرد.');
-        }
+
+        $allowed_dimensions = array('date', 'hour', 'query', 'page', 'country', 'device', 'searchAppearance');
+        $dimensions = is_array($dimensions) ? array_values(array_unique(array_map('strval', $dimensions))) : array();
+        if (array_diff($dimensions, $allowed_dimensions)) { return new WP_Error('eacm_gsc_dimensions', 'یکی از ابعاد درخواستی Search Console مجاز نیست.'); }
+
         $url = self::GSC_ENDPOINT . rawurlencode($site) . '/searchAnalytics/query';
-        $search_type = isset($opts['searchType']) && in_array($opts['searchType'], array('web', 'image', 'video', 'news', 'discover', 'googleNews'), true) ? $opts['searchType'] : 'web';
-        $data_state = isset($opts['dataState']) && in_array($opts['dataState'], array('final', 'all'), true) ? $opts['dataState'] : 'final';
-        $rows = array(); $start = 0; $page_size = 25000; $pages = 0;
+        $type = isset($opts['type']) ? (string) $opts['type'] : (isset($opts['searchType']) ? (string) $opts['searchType'] : 'web');
+        $allowed_types = array('web', 'image', 'video', 'news', 'discover', 'googleNews', 'webMultimodal');
+        if (!in_array($type, $allowed_types, true)) { return new WP_Error('eacm_gsc_type', 'نوع جستجوی Search Console نامعتبر است.'); }
+        $data_state = isset($opts['dataState']) ? strtolower((string) $opts['dataState']) : 'final';
+        if (!in_array($data_state, array('final', 'all', 'hourly_all'), true)) { return new WP_Error('eacm_gsc_state', 'dataState نامعتبر است.'); }
+        if ($data_state === 'hourly_all' && !in_array('hour', $dimensions, true)) { return new WP_Error('eacm_gsc_state', 'برای dataState=hourly_all باید بُعد hour هم انتخاب شود.'); }
+        if (in_array('hour', $dimensions, true) && $data_state !== 'hourly_all') { return new WP_Error('eacm_gsc_state', 'برای بُعد hour باید dataState=hourly_all انتخاب شود.'); }
+        if (in_array('hour', $dimensions, true) && in_array('date', $dimensions, true)) { return new WP_Error('eacm_gsc_dimensions', 'برای گزارش ساعتی، بُعد hour را جداگانه از date درخواست کنید.'); }
+
+        $scope = isset($opts['scope']) ? (string) $opts['scope'] : 'overall';
+        if (!in_array($scope, array('overall', 'generativeAi'), true)) { return new WP_Error('eacm_gsc_scope', 'scope نامعتبر است.'); }
+        if ($scope === 'generativeAi' && !in_array($type, array('web', 'webMultimodal', 'discover'), true)) { return new WP_Error('eacm_gsc_scope', 'scope=generativeAi فقط برای web، webMultimodal و discover پشتیبانی می‌شود.'); }
+        // These Search Console report types do not expose query-level performance rows.
+        if (in_array($type, array('discover', 'googleNews', 'webMultimodal'), true) || $scope === 'generativeAi') {
+            if (in_array('query', $dimensions, true)) { return new WP_Error('eacm_gsc_dimensions', 'برای Discover، Google News، جستجوی چندوجهی و scope=generativeAi تفکیک Query در Search Console ارائه نمی‌شود.'); }
+        }
+        if ($scope === 'generativeAi' && array_diff($dimensions, array('date', 'page', 'country', 'device'))) {
+            return new WP_Error('eacm_gsc_dimensions', 'در گزارش Generative AI فقط ابعاد date، page، country و device ارائه می‌شوند.');
+        }
+        if ($type === 'discover' && in_array('device', $dimensions, true)) {
+            return new WP_Error('eacm_gsc_dimensions', 'گزارش Discover در Search Console بُعد Device را ارائه نمی‌کند.');
+        }
+
+        $aggregation = isset($opts['aggregationType']) ? (string) $opts['aggregationType'] : 'auto';
+        if (!in_array($aggregation, array('auto', 'byPage', 'byProperty', 'byNewsShowcasePanel'), true)) { return new WP_Error('eacm_gsc_aggregation', 'aggregationType نامعتبر است.'); }
+        if (($aggregation === 'byProperty') && (in_array('page', $dimensions, true))) { return new WP_Error('eacm_gsc_aggregation', 'وقتی page گروه‌بندی شده است، aggregationType=byProperty مجاز نیست.'); }
+        if ($aggregation === 'byProperty' && in_array($type, array('discover', 'googleNews'), true)) { return new WP_Error('eacm_gsc_aggregation', 'aggregationType=byProperty برای Discover یا Google News پشتیبانی نمی‌شود.'); }
+        if ($aggregation === 'byNewsShowcasePanel' && !in_array($type, array('discover', 'googleNews'), true)) { return new WP_Error('eacm_gsc_aggregation', 'byNewsShowcasePanel فقط برای Discover یا Google News معتبر است.'); }
+
+        $filters = array();
+        if (!empty($opts['filters']) && is_array($opts['filters'])) {
+            foreach (array_slice($opts['filters'], 0, 10) as $f) {
+                if (!is_array($f)) { continue; }
+                $dimension = isset($f['dimension']) ? (string) $f['dimension'] : (isset($f[0]) ? (string) $f[0] : '');
+                $operator = isset($f['operator']) ? (string) $f['operator'] : (isset($f[1]) ? (string) $f[1] : 'contains');
+                $expression = isset($f['expression']) ? (string) $f['expression'] : (isset($f[2]) ? (string) $f[2] : '');
+                if (!in_array($dimension, array('country', 'device', 'page', 'query', 'searchAppearance', 'brandedClassification'), true) || !in_array($operator, array('contains', 'equals', 'notContains', 'notEquals', 'includingRegex', 'excludingRegex'), true) || $expression === '') { continue; }
+                if ($dimension === 'brandedClassification' && $operator !== 'equals') { return new WP_Error('eacm_gsc_filter', 'برای brandedClassification فقط operator=equals مجاز است.'); }
+                $filters[] = array('dimension' => $dimension, 'operator' => $operator, 'expression' => mb_substr($expression, 0, 4096));
+            }
+        }
+
+        $filter_lists = array();
+        if (!empty($opts['filterLists']) && is_array($opts['filterLists'])) {
+            foreach (array_slice($opts['filterLists'], 0, 5) as $f) {
+                if (!is_array($f)) { continue; }
+                $dimension = isset($f['dimension']) ? (string) $f['dimension'] : '';
+                $expressions = isset($f['expressions']) && is_array($f['expressions']) ? array_values(array_filter(array_map('strval', $f['expressions']))) : array();
+                if (!in_array($dimension, array('country', 'device'), true) || !$expressions) { continue; }
+                $filter_lists[] = array('dimension' => $dimension, 'expressions' => array_slice($expressions, 0, 100));
+            }
+        }
+        foreach ($filters as $filter) {
+            foreach ($filter_lists as $list) {
+                if ($filter['dimension'] === $list['dimension']) { return new WP_Error('eacm_gsc_filter', 'یک dimension نمی‌تواند هم‌زمان در filters و filterLists استفاده شود.'); }
+            }
+        }
+
+        $has_query_filter = false; $branded_filter = false; $news_showcase_filter = false; $has_page_filter = false;
+        foreach ($filters as $filter) {
+            if ($filter['dimension'] === 'query') { $has_query_filter = true; }
+            if ($filter['dimension'] === 'page') { $has_page_filter = true; }
+            if ($filter['dimension'] === 'brandedClassification') { $branded_filter = true; }
+            if ($filter['dimension'] === 'searchAppearance' && $filter['operator'] === 'equals' && $filter['expression'] === 'NEWS_SHOWCASE') { $news_showcase_filter = true; }
+        }
+        if ($branded_filter && $has_query_filter) {
+            return new WP_Error('eacm_gsc_filter', 'فیلتر query را نمی‌توان در همان درخواست با فیلتر brandedClassification ترکیب کرد.');
+        }
+        if ((in_array($type, array('discover', 'googleNews', 'webMultimodal'), true) || $scope === 'generativeAi') && $has_query_filter) {
+            return new WP_Error('eacm_gsc_filter', 'برای این نوع گزارش Search Console فیلتر Query در دسترس نیست.');
+        }
+        if ($scope === 'generativeAi') {
+            foreach ($filters as $filter) {
+                if (!in_array($filter['dimension'], array('country', 'device', 'page'), true)) {
+                    return new WP_Error('eacm_gsc_filter', 'در گزارش Generative AI فقط فیلترهای page، country و device قابل استفاده‌اند.');
+                }
+            }
+        }
+        if ($aggregation === 'byProperty' && ($has_page_filter || in_array('page', $dimensions, true))) {
+            return new WP_Error('eacm_gsc_aggregation', 'وقتی page فیلتر یا گروه‌بندی شده است، aggregationType=byProperty مجاز نیست.');
+        }
+        if ($aggregation === 'byNewsShowcasePanel') {
+            if (!$news_showcase_filter || $has_page_filter || in_array('page', $dimensions, true)) {
+                return new WP_Error('eacm_gsc_aggregation', 'byNewsShowcasePanel به فیلتر searchAppearance=NEWS_SHOWCASE نیاز دارد و با فیلتر یا گروه‌بندی page سازگار نیست.');
+            }
+            foreach ($filters as $filter) {
+                if ($filter['dimension'] === 'searchAppearance' && !($filter['operator'] === 'equals' && $filter['expression'] === 'NEWS_SHOWCASE')) {
+                    return new WP_Error('eacm_gsc_aggregation', 'برای byNewsShowcasePanel فقط فیلتر searchAppearance=NEWS_SHOWCASE مجاز است.');
+                }
+            }
+        }
+
+        $max_rows = max(1, min(50000, (int) $max_rows));
+        $page_size = 25000;
+        $rows = array(); $start = 0; $pages = 0; $last_response = array();
         do {
-            $body = array('startDate' => $from, 'endDate' => $to, 'dimensions' => $dimensions, 'rowLimit' => min($page_size, $max_rows - $start), 'startRow' => $start, 'dataState' => $data_state, 'searchType' => $search_type);
-            if (!empty($opts['filters']) && is_array($opts['filters'])) {
-                $filters = array();
-                foreach ($opts['filters'] as $f) { $filters[] = array('dimension' => $f[0], 'operator' => $f[1], 'expression' => $f[2]); }
-                $body['dimensionFilterGroups'] = array(array('groupType' => 'and', 'filters' => $filters));
+            $body = array(
+                'startDate' => $from,
+                'endDate' => $to,
+                'type' => $type,
+                'scope' => $scope,
+                'aggregationType' => $aggregation,
+                'rowLimit' => min($page_size, $max_rows - $start),
+                'startRow' => $start,
+                'dataState' => $data_state,
+            );
+            if ($dimensions) { $body['dimensions'] = $dimensions; }
+            if ($filters || $filter_lists) {
+                $group = array('groupType' => 'and');
+                if ($filters) { $group['filters'] = $filters; }
+                if ($filter_lists) { $group['filterLists'] = $filter_lists; }
+                $body['dimensionFilterGroups'] = array($group);
             }
             $data = $this->api_request($url, 'POST', $body);
             if (is_wp_error($data)) { return $data; }
+            $last_response = $data;
             $page_rows = isset($data['rows']) && is_array($data['rows']) ? $data['rows'] : array();
             foreach ($page_rows as $row) {
                 $item = array();
-                foreach ($dimensions as $i => $dim) { $item[$dim] = isset($row['keys'][$i]) ? $row['keys'][$i] : ''; }
-                $item['clicks'] = isset($row['clicks']) ? $row['clicks'] : 0;
-                $item['impressions'] = isset($row['impressions']) ? $row['impressions'] : 0;
-                $item['ctr'] = isset($row['ctr']) ? $row['ctr'] : 0;
-                $item['position'] = isset($row['position']) ? $row['position'] : 0;
+                $keys = isset($row['keys']) && is_array($row['keys']) ? $row['keys'] : array();
+                foreach ($dimensions as $i => $dim) { $item[$dim] = array_key_exists($i, $keys) ? $keys[$i] : ''; }
+                $item['clicks'] = array_key_exists('clicks', $row) ? $row['clicks'] : null;
+                $item['impressions'] = array_key_exists('impressions', $row) ? $row['impressions'] : null;
+                $item['ctr'] = array_key_exists('ctr', $row) ? $row['ctr'] : null;
+                $item['position'] = array_key_exists('position', $row) ? $row['position'] : null;
                 $rows[] = $item;
             }
             $got = count($page_rows); $start += $got; $pages++;
-            if ($got < $page_size || $start >= $max_rows || $pages >= 4) { break; }
+            if ($got < min($page_size, $max_rows - ($start - $got)) || $start >= $max_rows || $pages >= 2) { break; }
         } while (true);
-        return array('rows' => $rows, 'metadata' => array('row_count' => count($rows), 'search_type' => $search_type, 'data_state' => $data_state, 'truncated' => $pages >= 4 && count($rows) >= $max_rows));
+
+        return array('rows' => $rows, 'metadata' => array(
+            'row_count' => count($rows),
+            'type' => $type,
+            'search_type' => $type,
+            'scope' => $scope,
+            'data_state' => $data_state,
+            'aggregation_type_requested' => $aggregation,
+            'response_aggregation_type' => isset($last_response['responseAggregationType']) ? $last_response['responseAggregationType'] : null,
+            'api_metadata' => isset($last_response['metadata']) ? $last_response['metadata'] : array(),
+            'truncated' => count($rows) >= $max_rows,
+            'requested_row_limit' => $max_rows,
+        ));
     }
 
     /** URL Inspection API: index status, canonical, robots, rich results for one URL. */
@@ -223,12 +340,33 @@ class EACM_Google {
         return $this->api_request(self::GSC_SITES_ENDPOINT, 'GET');
     }
 
-    /** Sitemaps submitted for the configured property (with errors/warnings). */
-    public function list_sitemaps() {
+    /** Retrieve one Search Console property (read-only Sites.get). */
+    public function get_site($site_url = '') {
+        if ($site_url === '') { $s = EACM_Security::settings(); $site_url = isset($s['gsc_site_url']) ? trim($s['gsc_site_url']) : ''; }
+        if (!$site_url) { return new WP_Error('eacm_gsc_site', 'آدرس Property در Search Console وارد نشده است.'); }
+        return $this->api_request(self::GSC_ENDPOINT . rawurlencode($site_url), 'GET');
+    }
+
+    /** Sitemaps.list. A sitemapIndex can be supplied to expand one sitemap index. */
+    public function list_sitemaps($sitemap_index = '') {
         $s = EACM_Security::settings();
         $site = isset($s['gsc_site_url']) ? trim($s['gsc_site_url']) : '';
         if (!$site) { return new WP_Error('eacm_gsc_site', 'آدرس Property در Search Console وارد نشده است.'); }
-        return $this->api_request(self::GSC_ENDPOINT . rawurlencode($site) . '/sitemaps', 'GET');
+        $url = self::GSC_ENDPOINT . rawurlencode($site) . '/sitemaps';
+        if ($sitemap_index !== '') { $url = add_query_arg('sitemapIndex', $sitemap_index, $url); }
+        return $this->api_request($url, 'GET');
+    }
+
+    /** Sitemaps.get (read-only) for one submitted sitemap. */
+    public function get_sitemap($path, $sitemap_index = '') {
+        $s = EACM_Security::settings();
+        $site = isset($s['gsc_site_url']) ? trim($s['gsc_site_url']) : '';
+        $path = trim((string) $path);
+        if (!$site) { return new WP_Error('eacm_gsc_site', 'آدرس Property در Search Console وارد نشده است.'); }
+        if ($path === '' || strlen($path) > 2048) { return new WP_Error('eacm_gsc_sitemap', 'آدرس سایت‌مپ معتبر نیست.'); }
+        $url = self::GSC_ENDPOINT . rawurlencode($site) . '/sitemaps/' . rawurlencode($path);
+        if ($sitemap_index !== '') { $url = add_query_arg('sitemapIndex', $sitemap_index, $url); }
+        return $this->api_request($url, 'GET');
     }
 
     public function test_connection() {
