@@ -1,10 +1,11 @@
-# WP Site Connector — اتصال آنالیتیکس و MCP
+# Eskandari Analytics Connector for MCP — اتصال آنالیتیکس و MCP
 
 افزونه‌ای عمومی برای اتصال وردپرس به Google Analytics 4، Google Search Console، گزارش رویدادهای سایت و ابزارهای هوش مصنوعی از طریق endpoint احراز هویت‌شده MCP. ووکامرس اختیاری است؛ هسته افزونه بدون آن هم کار می‌کند و ابزارهای فروش فقط هنگام فعال‌بودن WooCommerce در دسترس قرار می‌گیرند.
 
 **مستندات:** [راهنمای اتصال MCP](docs/MCP_SETUP_FA.md) · [مستندات انگلیسی](README_EN.md) · [معماری](docs/ARCHITECTURE.md) · [تاریخچه تغییرات](CHANGELOG_FA.md)
 
-> این پروژه به‌صورت یک افزونه مستقل و متن‌باز برای وردپرس ارائه می‌شود و هنوز به‌عنوان افزونه رسمی در مخزن WordPress.org بررسی یا تأیید نشده است. پیش از استفاده در سایت عملیاتی، نکات امنیتی و محدودیت‌ها را مطالعه کنید.
+> ✅ این افزونه در مخزن رسمی وردپرس منتشر شده است: [Eskandari Analytics Connector for MCP در WordPress.org](https://wordpress.org/plugins/eskandari-analytics-connector-for-mcp/)
+> می‌توانید آن را مستقیم از پیشخوان وردپرس (افزونه‌ها ← افزودن) با جستجوی نامش نصب کنید.
 
 **English:** [Read the English documentation](README_EN.md)
 

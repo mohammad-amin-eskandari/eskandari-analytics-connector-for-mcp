@@ -1,10 +1,11 @@
-# WP Site Connector — Analytics & MCP
+# Eskandari Analytics Connector for MCP
 
 A WordPress plugin that connects a site to Google Analytics 4 (GA4), Google Search Console, first-party site-event reporting, and AI clients through an authenticated Model Context Protocol (MCP) endpoint. WooCommerce reporting is optional: the core plugin works without WooCommerce, while product and order tools are enabled only when WooCommerce is active.
 
 **Documentation:** [فارسی](README.md) · [MCP setup (English)](docs/MCP_SETUP_EN.md) · [MCP setup (فارسی)](docs/MCP_SETUP_FA.md) · [Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
 
-> This project is distributed as an independent GitHub plugin. It has not yet been submitted to or approved by the official WordPress Plugin Directory. Review the security and operational notes before enabling it on a production site.
+> ✅ Now available in the official WordPress Plugin Directory: [Eskandari Analytics Connector for MCP on WordPress.org](https://wordpress.org/plugins/eskandari-analytics-connector-for-mcp/)
+> Install it from your dashboard under Plugins → Add New by searching for its name.
 
 ## Features
 
