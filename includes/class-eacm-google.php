@@ -53,7 +53,8 @@ class EACM_Google {
         if (!$code) { EACM_Security::redirect_notice('کد مجوز گوگل دریافت نشد.', 'error'); }
         $s = EACM_Security::settings();
         $secret = EACM_Security::secret('google_client_secret_enc');
-        $response = wp_remote_post(self::TOKEN_ENDPOINT, array(
+        $response = $this->request_with_retry(self::TOKEN_ENDPOINT, array(
+            'method' => 'POST',
             'timeout' => 25,
             'headers' => array('Content-Type' => 'application/x-www-form-urlencoded'),
             'body' => array(
@@ -96,7 +97,8 @@ class EACM_Google {
         if (!$refresh || empty($s['google_client_id']) || !$client_secret) {
             return new WP_Error('eacm_google_not_connected', 'اتصال گوگل برقرار نیست یا Refresh Token وجود ندارد.');
         }
-        $response = wp_remote_post(self::TOKEN_ENDPOINT, array(
+        $response = $this->request_with_retry(self::TOKEN_ENDPOINT, array(
+            'method' => 'POST',
             'timeout' => 25,
             'headers' => array('Content-Type' => 'application/x-www-form-urlencoded'),
             'body' => array(
@@ -116,6 +118,29 @@ class EACM_Google {
         return $body['access_token'];
     }
 
+    /**
+     * Retry transient transport/TLS failures and temporary Google 5xx responses.
+     * Certificate verification is deliberately kept enabled; retrying must never weaken TLS.
+     */
+    private function request_with_retry($url, $args, $attempts = 3) {
+        $attempts = max(1, min(4, (int) $attempts));
+        $args['sslverify'] = true;
+        $args['redirection'] = isset($args['redirection']) ? min(2, (int) $args['redirection']) : 2;
+        $response = null;
+        for ($attempt = 1; $attempt <= $attempts; $attempt++) {
+            $response = wp_remote_request($url, $args);
+            $retry = is_wp_error($response);
+            if (!$retry) {
+                $status = (int) wp_remote_retrieve_response_code($response);
+                $retry = in_array($status, array(408, 425, 500, 502, 503, 504), true);
+            }
+            if (!$retry || $attempt >= $attempts) { break; }
+            // Short exponential backoff: 300ms, then 600ms for the default three attempts.
+            usleep((int) (300000 * pow(2, $attempt - 1)));
+        }
+        return $response;
+    }
+
     private function decode_response($response) {
         if (is_wp_error($response)) { return $response; }
         $code = wp_remote_retrieve_response_code($response);
@@ -132,7 +157,9 @@ class EACM_Google {
         if (is_wp_error($token)) { return $token; }
         $args = array('method' => $method, 'timeout' => 45, 'headers' => array('Authorization' => 'Bearer ' . $token, 'Accept' => 'application/json'));
         if ($body !== null) { $args['headers']['Content-Type'] = 'application/json'; $args['body'] = wp_json_encode($body); }
-        $response = wp_remote_request($url, $args);
+        $args['sslverify'] = true;
+        $args['redirection'] = 2;
+        $response = $this->request_with_retry($url, $args);
         return $this->decode_response($response);
     }
 
@@ -181,6 +208,9 @@ class EACM_Google {
         $allowed_dimensions = array('date', 'hour', 'query', 'page', 'country', 'device', 'searchAppearance');
         $dimensions = is_array($dimensions) ? array_values(array_unique(array_map('strval', $dimensions))) : array();
         if (array_diff($dimensions, $allowed_dimensions)) { return new WP_Error('eacm_gsc_dimensions', 'یکی از ابعاد درخواستی Search Console مجاز نیست.'); }
+        if (in_array('searchAppearance', $dimensions, true) && count($dimensions) > 1) {
+            return new WP_Error('eacm_gsc_dimensions', 'searchAppearance باید به‌تنهایی بُعد گروه‌بندی باشد؛ برای جزئیات Page یا Query، ابتدا نوع Search Appearance را فهرست و سپس همان نوع را با فیلتر searchAppearance درخواست کنید.');
+        }
 
         $url = self::GSC_ENDPOINT . rawurlencode($site) . '/searchAnalytics/query';
         $type = isset($opts['type']) ? (string) $opts['type'] : (isset($opts['searchType']) ? (string) $opts['searchType'] : 'web');
@@ -365,7 +395,6 @@ class EACM_Google {
         if (!$site) { return new WP_Error('eacm_gsc_site', 'آدرس Property در Search Console وارد نشده است.'); }
         if ($path === '' || strlen($path) > 2048) { return new WP_Error('eacm_gsc_sitemap', 'آدرس سایت‌مپ معتبر نیست.'); }
         $url = self::GSC_ENDPOINT . rawurlencode($site) . '/sitemaps/' . rawurlencode($path);
-        if ($sitemap_index !== '') { $url = add_query_arg('sitemapIndex', $sitemap_index, $url); }
         return $this->api_request($url, 'GET');
     }
 

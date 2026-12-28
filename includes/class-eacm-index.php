@@ -25,6 +25,72 @@ class EACM_Index {
         add_action('wp_ajax_eacm_index_step', array($this, 'ajax_step'));
         add_action('wp_ajax_eacm_index_live', array($this, 'ajax_live'));
         add_action('wp_ajax_eacm_index_reset', array($this, 'ajax_reset'));
+        add_action('eacm_index_cron_process', array($this, 'cron_process'));
+    }
+
+    /** Schedule one background batch without creating duplicate cron events. */
+    private function schedule_background_scan($delay = 300) {
+        if (!wp_next_scheduled('eacm_index_cron_process')) {
+            wp_schedule_single_event(time() + max(60, (int) $delay), 'eacm_index_cron_process');
+        }
+    }
+
+    /** Seconds until the next Google Search Console quota day in Pacific time. */
+    private function seconds_until_quota_reset() {
+        try {
+            $tz = new DateTimeZone('America/Los_Angeles');
+            $next = new DateTimeImmutable('tomorrow 00:15:00', $tz);
+            return max(900, $next->getTimestamp() - time());
+        } catch (Exception $e) {
+            return DAY_IN_SECONDS;
+        }
+    }
+
+    /** Identify transport errors that are safe to retry without changing URL state. */
+    private function is_transient_transport_error($message) {
+        $message = strtolower((string) $message);
+        foreach (array('curl error', 'tls', 'ssl connect', 'http_request_failed', 'timed out', 'timeout', 'could not resolve', 'failed to connect', 'connection reset', 'connection refused', 'network is unreachable') as $needle) {
+            if (strpos($message, $needle) !== false) { return true; }
+        }
+        return false;
+    }
+
+    /**
+     * Continue the URL Inspection queue in the background. WP-Cron is traffic-triggered,
+     * so a real server cron can call wp-cron.php on low-traffic sites for precise scheduling.
+     */
+    public function cron_process() {
+        if (get_transient('eacm_index_cron_lock')) { return; }
+        if (!$this->google->is_connected() || $this->property() === '') { return; }
+        set_transient('eacm_index_cron_lock', 1, 7 * MINUTE_IN_SECONDS);
+
+        $result = $this->process_batch(15, 7, 20);
+        delete_transient('eacm_index_cron_lock');
+
+        if (is_wp_error($result)) {
+            $message = $result->get_error_message();
+            EACM_Security::log('index_cron', 'error', $message);
+            if ($this->is_transient_transport_error($message)) { $this->schedule_background_scan(15 * MINUTE_IN_SECONDS); }
+            return;
+        }
+        $pending = isset($result['pending']) ? (int) $result['pending'] : 0;
+        if ($pending <= 0) { return; }
+        if (!empty($result['busy'])) { $this->schedule_background_scan(2 * MINUTE_IN_SECONDS); return; }
+
+        if (!empty($result['quota_hit']) || $this->quota_used() >= self::DAILY_QUOTA_SAFE) {
+            $this->schedule_background_scan($this->seconds_until_quota_reset());
+            return;
+        }
+        if (!empty($result['retryable'])) {
+            $this->schedule_background_scan(15 * MINUTE_IN_SECONDS);
+            EACM_Security::log('index_cron', 'warning', 'خطای موقت ارتباط با گوگل؛ ادامه بازرسی URLها ۱۵ دقیقه بعد زمان‌بندی شد.');
+            return;
+        }
+        if (!empty($result['fatal'])) {
+            EACM_Security::log('index_cron', 'error', isset($result['message']) ? $result['message'] : 'بازرسی پس‌زمینه به علت خطای دسترسی متوقف شد.');
+            return;
+        }
+        $this->schedule_background_scan(5 * MINUTE_IN_SECONDS);
     }
 
     public static function table() {
@@ -395,6 +461,10 @@ class EACM_Index {
         if ($site === '') { return new WP_Error('eacm_gsc_site', 'آدرس Property در Search Console وارد نشده است.'); }
         $remaining_quota = self::DAILY_QUOTA_SAFE - $this->quota_used();
         if ($remaining_quota <= 0) { return array('processed' => 0, 'errors' => 0, 'quota_hit' => true, 'pending' => $this->pending_count($ttl_days, $only_new), 'message' => 'سهمیه روزانه URL Inspection (حدود ۲۰۰۰ در روز) تمام شده است؛ فردا ادامه دهید.'); }
+        if (get_transient('eacm_index_batch_lock')) {
+            return array('processed' => 0, 'errors' => 0, 'quota_hit' => false, 'pending' => $this->pending_count($ttl_days, $only_new), 'quota_used_today' => $this->quota_used(), 'retryable' => false, 'busy' => true, 'message' => 'یک نوبت بررسی دیگر در حال اجراست؛ از اجرای هم‌زمان جلوگیری شد.');
+        }
+        set_transient('eacm_index_batch_lock', 1, 6 * MINUTE_IN_SECONDS);
         $limit = min($limit, $remaining_quota);
         $cutoff = gmdate('Y-m-d H:i:s', time() - $ttl_days * DAY_IN_SECONDS);
         // Older plugin versions stored a compact summary only. Re-inspect those rows once
@@ -404,7 +474,7 @@ class EACM_Index {
             ? $wpdb->prepare("SELECT id, url FROM %i WHERE $where ORDER BY in_sitemap DESC, id ASC LIMIT %d", $table, $limit)
             : $wpdb->prepare("SELECT id, url FROM %i WHERE $where ORDER BY (inspection_json IS NULL OR inspection_json = '') DESC, (inspected_at IS NULL) DESC, in_sitemap DESC, id ASC LIMIT %d", $table, $cutoff, $limit);
         $rows = $wpdb->get_results($sql, ARRAY_A);
-        $start = microtime(true); $processed = 0; $errors = 0; $quota_hit = false; $fatal = '';
+        $start = microtime(true); $processed = 0; $errors = 0; $quota_hit = false; $fatal = ''; $retryable = false;
         foreach ((array) $rows as $row) {
             if ((microtime(true) - $start) > $time_budget) { break; }
             $result = $this->google->inspect_url($row['url'], $site);
@@ -413,7 +483,15 @@ class EACM_Index {
                 $status = is_array($data) && isset($data['status']) ? (int) $data['status'] : 0;
                 if ($status === 429) { $quota_hit = true; $this->quota_set_full(); break; }
                 if ($status === 401 || $status === 403) { $fatal = $result->get_error_message() . ' — مطمئن شوید دسترسی Search Console (scope) و مالکیت/دسترسی Property درست است؛ در صورت نیاز اتصال گوگل را دوباره تأیید کنید.'; break; }
-                if ($status >= 500 || $status === 0) { $fatal = 'خطای موقت سرویس گوگل: ' . $result->get_error_message(); break; }
+                if ($status >= 500 || $status === 0) {
+                    $retryable = true;
+                    $detail = $result->get_error_message();
+                    $is_tls = stripos($detail, 'cURL error 35') !== false || stripos($detail, 'TLS') !== false;
+                    $fatal = $is_tls
+                        ? 'ارتباط امن TLS با گوگل برقرار نشد. پس از ۳ تلاش مجدد، URL در صف باقی ماند و بازرسی پس‌زمینه دوباره تلاش می‌کند. اگر خطا ادامه داشت، cURL/OpenSSL و CA Bundle هاست باید بررسی شوند: ' . $detail
+                        : 'خطای موقت ارتباط با سرویس گوگل. URL در صف باقی ماند و بعداً دوباره بررسی می‌شود: ' . $detail;
+                    break;
+                }
                 $this->save_result($row['id'], null, mb_substr($result->get_error_message(), 0, 250));
                 $errors++; $processed++; $this->quota_add(1);
                 continue;
@@ -422,7 +500,8 @@ class EACM_Index {
             $processed++; $this->quota_add(1);
             usleep(120000); // stay well below 600 queries / minute
         }
-        $out = array('processed' => $processed, 'errors' => $errors, 'quota_hit' => $quota_hit, 'pending' => $this->pending_count($ttl_days, $only_new), 'quota_used_today' => $this->quota_used());
+        delete_transient('eacm_index_batch_lock');
+        $out = array('processed' => $processed, 'errors' => $errors, 'quota_hit' => $quota_hit, 'pending' => $this->pending_count($ttl_days, $only_new), 'quota_used_today' => $this->quota_used(), 'retryable' => $retryable);
         if ($fatal) { $out['message'] = $fatal; $out['fatal'] = true; }
         elseif ($quota_hit) { $out['message'] = 'سهمیه روزانه گوگل پر شد؛ بررسی فردا ادامه پیدا می‌کند.'; }
         return $out;
@@ -718,21 +797,39 @@ class EACM_Index {
 
     private function crux_request($body) {
         $key = EACM_Security::secret('google_api_key_enc');
-        if (!$key) { return new WP_Error('eacm_crux_key', 'برای Core Web Vitals باید API Key گوگل (با فعال‌بودن Chrome UX Report API) در تنظیمات افزونه ذخیره شود.'); }
-        $response = wp_remote_post(add_query_arg('key', rawurlencode($key), self::CRUX_ENDPOINT), array('timeout' => 25, 'headers' => array('Content-Type' => 'application/json'), 'body' => wp_json_encode($body)));
-        if (is_wp_error($response)) { return $response; }
+        if (!$key) { return new WP_Error('eacm_crux_key', 'برای Core Web Vitals باید API Key گوگل را در تنظیمات ذخیره کنید و Chrome UX Report API در Google Cloud فعال باشد.'); }
+        $url = add_query_arg('key', $key, self::CRUX_ENDPOINT);
+        $args = array('method' => 'POST', 'timeout' => 25, 'sslverify' => true, 'redirection' => 2, 'headers' => array('Content-Type' => 'application/json'), 'body' => wp_json_encode($body));
+        $response = null;
+        for ($attempt = 1; $attempt <= 3; $attempt++) {
+            $response = wp_remote_request($url, $args);
+            if (is_wp_error($response)) {
+                if ($attempt < 3) { usleep(300000 * $attempt); continue; }
+                return $response;
+            }
+            $http_code = (int) wp_remote_retrieve_response_code($response);
+            if (!in_array($http_code, array(408, 425, 500, 502, 503, 504), true) || $attempt >= 3) { break; }
+            usleep(300000 * $attempt);
+        }
         $code = (int) wp_remote_retrieve_response_code($response);
         $json = json_decode(wp_remote_retrieve_body($response), true);
         if ($code === 404) { return array('_no_data' => true); }
         if ($code < 200 || $code >= 300 || !is_array($json)) {
-            $msg = is_array($json) && isset($json['error']['message']) ? $json['error']['message'] : 'خطای CrUX (HTTP ' . $code . ').';
-            return new WP_Error('eacm_crux_http', $msg, array('status' => $code));
+            $api_message = is_array($json) && isset($json['error']['message']) ? $json['error']['message'] : '';
+            if ($code === 400) { $msg = 'درخواست CrUX معتبر نیست یا API Key اشتباه است. مقدار کلید و محدودیت‌های آن را بررسی کنید. ' . $api_message; }
+            elseif ($code === 403) { $msg = 'دسترسی CrUX رد شد. Chrome UX Report API را در Google Cloud فعال کنید و محدودیت API Key را بررسی کنید. ' . $api_message; }
+            elseif ($code === 429) { $msg = 'سهمیه درخواست‌های Chrome UX Report API تمام شده است؛ بعداً دوباره امتحان کنید. ' . $api_message; }
+            else { $msg = $api_message !== '' ? $api_message : 'خطای CrUX (HTTP ' . $code . ').'; }
+            return new WP_Error('eacm_crux_http', trim($msg), array('status' => $code));
         }
         return $json;
     }
 
     public function cwv_for($target, $is_url, $form_factor) {
-        $cache = 'eacm_cwv_' . md5($target . '|' . ($is_url ? 'u' : 'o') . '|' . $form_factor);
+        // Include a one-way key fingerprint so replacing the API Key never reuses old cached results.
+        $key = EACM_Security::secret('google_api_key_enc');
+        $key_fingerprint = $key ? substr(hash('sha256', $key), 0, 12) : 'no-key';
+        $cache = 'eacm_cwv_' . md5($target . '|' . ($is_url ? 'u' : 'o') . '|' . $form_factor . '|' . $key_fingerprint);
         $hit = get_transient($cache);
         if (is_array($hit)) { return $hit; }
         $body = array(($is_url ? 'url' : 'origin') => $target);
@@ -789,13 +886,21 @@ class EACM_Index {
         $result = $this->sync_queue(true, true);
         if (is_wp_error($result)) { EACM_Security::log('index', 'error', $result->get_error_message()); wp_send_json_error(array('message' => $result->get_error_message())); }
         EACM_Security::log('index', 'success', 'فهرست URL همگام شد: ' . $result['total_in_queue'] . ' آدرس.');
+        if ($this->pending_count(7) > 0) { $this->schedule_background_scan(60); }
         wp_send_json_success($result);
     }
 
     public function ajax_step() {
         $this->check_ajax();
         $result = $this->process_batch(15, 7, 25);
-        if (is_wp_error($result)) { wp_send_json_error(array('message' => $result->get_error_message())); }
+        if (is_wp_error($result)) {
+            if ($this->is_transient_transport_error($result->get_error_message())) { $this->schedule_background_scan(15 * MINUTE_IN_SECONDS); }
+            wp_send_json_error(array('message' => $result->get_error_message()));
+        }
+        if (!empty($result['pending'])) {
+            $delay = !empty($result['retryable']) ? 15 * MINUTE_IN_SECONDS : (!empty($result['quota_hit']) ? $this->seconds_until_quota_reset() : 5 * MINUTE_IN_SECONDS);
+            $this->schedule_background_scan($delay);
+        }
         wp_send_json_success($result);
     }
 
@@ -813,6 +918,7 @@ class EACM_Index {
 
     public function ajax_reset() {
         $this->check_ajax();
+        wp_clear_scheduled_hook('eacm_index_cron_process');
         $this->reset_queue();
         wp_send_json_success(array('message' => 'فهرست و نتایج بررسی پاک شد.'));
     }

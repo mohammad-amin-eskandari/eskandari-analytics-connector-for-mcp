@@ -150,7 +150,6 @@ class EACM_Exporter {
             if ($task['name'] === 'gsc_sitemaps') {
                 $expanded_tasks[] = array('type' => 'gsc', 'name' => 'gsc_properties');
                 $expanded_tasks[] = array('type' => 'gsc', 'name' => 'gsc_sitemaps_details');
-                $expanded_tasks[] = array('type' => 'gsc', 'name' => 'gsc_search_appearance_page_query');
                 $expanded_tasks[] = array('type' => 'gsc', 'name' => 'gsc_hourly');
                 $expanded_tasks[] = array('type' => 'gsc', 'name' => 'gsc_branded_classification');
                 $expanded_tasks[] = array('type' => 'gsc', 'name' => 'gsc_news_showcase_discover');
@@ -317,16 +316,6 @@ class EACM_Exporter {
     private function process_gsc(&$job, $name) {
         if (!$this->google->is_connected()) { $job['sources']['gsc'] = 'not_connected'; return true; }
         if ($name === 'gsc_search_appearance') { return $this->process_gsc_appearance($job); }
-        if ($name === 'gsc_search_appearance_page_query') {
-            $dims = array('searchAppearance', 'page', 'query');
-            $data = $this->google->run_gsc_query($dims, isset($job['gsc_from']) ? $job['gsc_from'] : $job['from'], isset($job['gsc_to']) ? $job['gsc_to'] : $job['to'], 50000, array('type' => 'web'));
-            if (is_wp_error($data)) {
-                $job['sources']['gsc'] = 'partial';
-                $job['notes'][] = 'گزارش ترکیبی Search Appearance / Page / Query در دسترس نبود: ' . $data->get_error_message();
-                $data = array('rows' => array(), 'metadata' => array('type' => 'web', 'unavailable' => true, 'error' => $data->get_error_message()));
-            }
-            return $this->save_gsc_query_output($job, 'gsc_search_appearance_page_query.csv', $data, $dims);
-        }
         if ($name === 'gsc_search_types') { return $this->process_gsc_types($job); }
         if ($name === 'gsc_sitemaps') { return $this->process_gsc_sitemaps($job); }
         if ($name === 'gsc_properties') { return $this->process_gsc_properties($job); }
@@ -388,7 +377,6 @@ class EACM_Exporter {
             $data = array('rows' => array(), 'metadata' => array('type' => 'web', 'data_state' => 'all', 'unavailable' => true, 'error' => $data->get_error_message()));
         }
         $saved = $this->save_gsc_query_output($job, 'gsc_daily_recent_all.csv', $data, array('date'));
-        if ($saved === true) { $job['notes'][] = 'gsc_daily_recent_all.csv با dataState=all شامل داده‌های تازه و قابل تغییر است؛ نسخه نهایی آن را در gsc_daily.csv ببینید.'; }
         return $saved;
     }
 
@@ -500,7 +488,6 @@ class EACM_Exporter {
             $data = array('rows' => array(), 'metadata' => array('type' => 'web', 'data_state' => 'hourly_all', 'unavailable' => true, 'error' => $data->get_error_message()));
         }
         $saved = $this->save_gsc_query_output($job, 'gsc_hourly_recent.csv', $data, array('hour'));
-        if ($saved === true) { $job['notes'][] = 'gsc_hourly_recent.csv شامل داده‌های تازه و ممکن است ناقص/موقت باشد؛ با گزارش روزانه نهایی مقایسه شود.'; }
         return $saved;
     }
 
@@ -561,8 +548,12 @@ class EACM_Exporter {
         $ai_from = isset($job['gsc_from']) ? $job['gsc_from'] : $job['from'];
         $ai_to = isset($job['gsc_to']) ? $job['gsc_to'] : $job['to'];
         if ($ai_from < '2026-05-18') { $ai_from = '2026-05-18'; }
-        $datasets = array('daily' => array('date'), 'pages' => array('page'), 'countries' => array('country'), 'devices' => array('device'));
-        foreach (array('web', 'webMultimodal', 'discover') as $type) {
+        $datasets_by_type = array(
+            'web' => array('daily' => array('date'), 'pages' => array('page'), 'countries' => array('country'), 'devices' => array('device')),
+            'webMultimodal' => array('daily' => array('date'), 'pages' => array('page'), 'countries' => array('country'), 'devices' => array('device')),
+            'discover' => array('daily' => array('date'), 'pages' => array('page'), 'countries' => array('country')),
+        );
+        foreach ($datasets_by_type as $type => $datasets) {
             foreach ($datasets as $label => $dimensions) {
                 $data = ($ai_from > $ai_to ? array('rows' => array(), 'metadata' => array('unavailable_before' => '2026-05-18')) : $this->google->run_gsc_query($dimensions, $ai_from, $ai_to, 25000, array('type' => $type, 'scope' => 'generativeAi')));
                 $file = 'gsc_generative_ai_' . $type . '_' . $label . '.csv';
@@ -619,15 +610,14 @@ class EACM_Exporter {
         foreach ((isset($data['sitemap']) ? $data['sitemap'] : array()) as $sitemap) {
             $path = isset($sitemap['path']) ? (string) $sitemap['path'] : '';
             if ($path === '') { continue; }
-            $detail = $this->google->get_sitemap($path);
-            if (is_wp_error($detail)) { $sitemap_detail_errors = true; }
-            $append_jsonl(array('path' => $path, 'sitemap_index' => '', 'response' => is_wp_error($detail) ? array('error' => $detail->get_error_message()) : $detail));
+            // Sitemaps.list already returns the Sitemaps resource, including errors, warnings and contents.
+            $append_jsonl(array('path' => $path, 'sitemap_index' => '', 'source' => 'Sitemaps.list', 'response' => $sitemap));
             $detail_count++;
-            if (!empty($sitemap['isSitemapsIndex']) && $detail_count < $detail_limit) {
+            if (!empty($sitemap['isSitemapsIndex']) && $child_count < $child_limit) {
                 $child_data = $this->google->list_sitemaps($path);
                 if (is_wp_error($child_data)) {
                     $sitemap_detail_errors = true;
-                    $append_jsonl(array('path' => $path, 'sitemap_index' => $path, 'children_error' => $child_data->get_error_message()));
+                    $append_jsonl(array('path' => $path, 'sitemap_index' => $path, 'source' => 'Sitemaps.list', 'children_error' => $child_data->get_error_message()));
                     continue;
                 }
                 foreach ((isset($child_data['sitemap']) ? $child_data['sitemap'] : array()) as $child) {
@@ -643,22 +633,26 @@ class EACM_Exporter {
                         'last_submitted' => isset($child['lastSubmitted']) ? $child['lastSubmitted'] : '',
                         'last_downloaded' => isset($child['lastDownloaded']) ? $child['lastDownloaded'] : '',
                     ));
-                    $this->append_rows($children_path, $child_rows, array('sitemap_index','path','type','errors','warnings','is_pending','last_submitted','last_downloaded'), array());
+                    if (!$this->append_rows($children_path, $child_rows, array('sitemap_index','path','type','errors','warnings','is_pending','last_submitted','last_downloaded'), array())) {
+                        return new WP_Error('eacm_gsc_write', 'نوشتن فهرست زیرسایت‌مپ‌ها ناموفق بود.');
+                    }
                     $child_count++;
-                    if ($detail_count >= $detail_limit) { $details_truncated = true; continue; }
-                    $child_detail = $this->google->get_sitemap($child_path, $path);
-                    if (is_wp_error($child_detail)) { $sitemap_detail_errors = true; }
-                    $append_jsonl(array('path' => $child_path, 'sitemap_index' => $path, 'response' => is_wp_error($child_detail) ? array('error' => $child_detail->get_error_message()) : $child_detail));
-                    $detail_count++;
+                    // The child object returned by Sitemaps.list?sitemapIndex=... is already its full resource.
+                    if ($detail_count < $detail_limit) {
+                        $append_jsonl(array('path' => $child_path, 'sitemap_index' => $path, 'source' => 'Sitemaps.list?sitemapIndex', 'response' => $child));
+                        $detail_count++;
+                    } else {
+                        $details_truncated = true;
+                    }
                 }
             }
             if ($detail_count >= $detail_limit) { $details_truncated = true; break; }
         }
         $job['files']['gsc_sitemap_details.jsonl'] = $detail_count;
         $job['files']['gsc_sitemap_children.csv'] = $child_count;
-        if ($details_truncated || count(isset($data['sitemap']) ? $data['sitemap'] : array()) > $detail_limit) { $job['notes'][] = 'جزئیات پاسخ کامل حداکثر ۲۵۰ سایت‌مپ/زیرسایت‌مپ اول ذخیره شد؛ فهرست سایت‌مپ‌ها در gsc_sitemaps_api.json باقی است.'; }
+        if ($details_truncated || count(isset($data['sitemap']) ? $data['sitemap'] : array()) > $detail_limit) { $job['notes'][] = 'جزئیات سایت‌مپ‌ها حداکثر برای ۲۵۰ مورد در gsc_sitemap_details.jsonl ذخیره شد؛ فهرست کامل سایت‌مپ‌ها در gsc_sitemaps_api.json باقی است.'; }
         if ($children_truncated) { $job['notes'][] = 'فهرست زیرسایت‌مپ‌ها برای جلوگیری از ZIP بسیار بزرگ به ۵۰۰۰ مورد محدود شد.'; }
-        if ($sitemap_detail_errors) { $job['sources']['gsc'] = 'partial'; $job['notes'][] = 'برخی جزئیات Sitemaps.get یا فهرست زیرسایت‌مپ‌ها از API دریافت نشد؛ خطا در gsc_sitemap_details.jsonl ثبت شده است.'; }
+        if ($sitemap_detail_errors) { $job['sources']['gsc'] = 'partial'; $job['notes'][] = 'فهرست زیرسایت‌مپ‌های دست‌کم یک sitemap index از API دریافت نشد؛ خطای دقیق در gsc_sitemap_details.jsonl ثبت شده است.'; }
         $this->mark_source_success($job, 'gsc');
         return true;
     }
@@ -1233,7 +1227,7 @@ class EACM_Exporter {
         return "# گزارش جامع سایت برای تحلیل در ChatGPT\n\n" .
             "بازه Performance و Analytics: **{$o['report_period']['from']} تا {$o['report_period']['to_requested']}** ({$o['report_period']['timezone']}).\n\n" .
             "## بخش‌های گزارش\n" .
-            "- Search Console Performance: کلیک، نمایش، CTR، رتبه، Query، Page، Query+Page، Device، Country، Search Appearance و ترکیب Search Appearance + Page + Query. تاریخ‌های این API بر اساس منطقه زمانی America/Los_Angeles هستند.\n" .
+            "- Search Console Performance: کلیک، نمایش، CTR، رتبه، Query، Page، Query+Page، Device، Country و Search Appearance. جزئیات Page/Query برای هر Search Appearance با فرایند دو مرحله‌ای و فیلتر همان appearance دریافت می‌شود. تاریخ‌های این API بر اساس منطقه زمانی America/Los_Angeles هستند.\n" .
             "- Search types: web، image، video، news، Discover، Google News و webMultimodal با ابعاد قابل‌ارائه هر نوع؛ Query برای Discover، Google News و multimodal درخواست نمی‌شود.\n" .
             "- قابلیت‌های جدید Search Console: داده روزانه تازه با dataState=all، داده ساعتی اخیر، branded classification، News Showcase و گزارش Generative AI در فایل‌های جداگانه.\n" .
             "- Properties و Sitemaps: فهرست Propertyها، جزئیات Property انتخاب‌شده، وضعیت و جزئیات سایت‌مپ‌ها و زیرسایت‌مپ‌ها.\n" .
@@ -1258,9 +1252,9 @@ class EACM_Exporter {
             "2. برای روند کلی Performance از gsc_daily.csv استفاده کن؛ برای Queryها از gsc_queries.csv، صفحات از gsc_pages.csv و ترکیب عبارت/صفحه از gsc_query_pages.csv استفاده کن.\n" .
             "3. Search Console بر اساس نوع جستجو تفکیک شده است. فایل‌های gsc_type_{type}_{dataset}.csv فقط ابعاد پشتیبانی‌شده همان نوع را دارند؛ Discover، Google News و multimodal خروجی Query ندارند. فایل‌های بدون پیشوند type مربوط به web هستند.\n" .
             "4. برای Search Appearance اول gsc_search_appearance.csv و بعد gsc_search_appearance_details.csv را بخوان. فایل دوم صفحه و Query هر appearance را با فیلتر اختصاصی نشان می‌دهد.\n" .
-            "5. gsc_daily_recent_all.csv داده روزانه تازه با dataState=all و gsc_hourly_recent.csv داده ساعتی با dataState=hourly_all دارند؛ هر دو ممکن است ناقص/قابل تغییر باشند و نباید با gsc_daily.csv نهایی یکی فرض شوند.\n" .
-            "6. gsc_branded_classification.csv تفکیک branded/non-branded را در صورت وجود داده ارائه می‌کند. فایل‌های gsc_generative_ai_{type}_{daily|pages|countries|devices}.csv فقط داده scope=generativeAi را شامل می‌شوند.\n" .
-            "7. gsc_properties.csv فهرست دسترسی‌ها را نشان می‌دهد. gsc_news_showcase_discover.csv و gsc_news_showcase_googleNews.csv عملکرد News Showcase را با تجمیع اجباری پنل نشان می‌دهند. gsc_sitemaps.csv خلاصه سایت‌مپ‌ها، gsc_sitemaps_api.json پاسخ خام فهرست، gsc_sitemap_details.jsonl جزئیات Sitemaps.get و gsc_sitemap_children.csv فرزندان sitemap index را نگه می‌دارند.\n" .
+            "5. gsc_daily_recent_all.csv داده روزانه تازه با dataState=all و gsc_hourly_recent.csv داده ساعتی با dataState=hourly_all دارند؛ این‌ها خطا نیستند و ممکن است ناقص/قابل تغییر باشند. برای تشخیص دقیق مرز داده ناقص، فایل metadata کنار هر CSV و فیلدهای first_incomplete_date یا first_incomplete_hour را بررسی کن؛ gsc_daily.csv داده نهایی است.\n" .
+            "6. gsc_branded_classification.csv تفکیک branded/non-branded را در صورت وجود داده ارائه می‌کند. داده‌های Generative AI در فایل‌های جداگانه ذخیره می‌شوند: web و webMultimodal شامل daily/pages/countries/devices هستند؛ Discover فقط daily/pages/countries دارد و فایل devices برای آن تولید نمی‌شود.\n" .
+            "7. gsc_properties.csv فهرست دسترسی‌ها را نشان می‌دهد. gsc_news_showcase_discover.csv و gsc_news_showcase_googleNews.csv عملکرد News Showcase را با تجمیع اجباری پنل نشان می‌دهند. gsc_sitemaps.csv خلاصه سایت‌مپ‌ها، gsc_sitemaps_api.json پاسخ خام فهرست، gsc_sitemap_details.jsonl منابع کامل برگشتی Sitemaps.list و فهرست زیرسایت‌مپ‌ها را نگه می‌دارد؛ gsc_sitemap_children.csv فرزندان sitemap index را جدا می‌کند.\n" .
             "8. index_queue_urls.csv فهرست URLهای کشف‌شده را همراه با وضعیت بازرسی نشان می‌دهد. inspected_at خالی یعنی URL هنوز توسط این افزونه بررسی نشده است. index_status_urls.csv وضعیت‌های بازرسی‌شده را دارد؛ به کل ایندکس گوگل تعمیم قطعی نده.\n" .
             "9. index_inspection_details.jsonl پاسخ کامل URL Inspection را به‌ازای هر URL حفظ می‌کند. برای جزئیات خطاها از index_amp_issues.csv، index_mobile_usability_issues.csv، index_rich_result_issues.csv و برای لینک‌های ارجاع از index_referring_urls.csv استفاده کن.\n" .
             "10. index_status_summary.csv شمارش وضعیت‌های Pages را فقط در میان URLهای بازرسی‌شده نشان می‌دهد. در index_pages_overview.json فیلد never_inspected و سایر شمارش‌های صف را بررسی کن.\n" .

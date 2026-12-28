@@ -4,7 +4,7 @@ Tags: analytics, google-analytics, search-console, mcp, woocommerce
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.6.0
+Stable tag: 1.6.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -38,6 +38,13 @@ Visitor event tracking and attribution are disabled by default. When enabled, th
 WooCommerce is required only for product and order reporting and order attribution.
 
 == Changelog ==
+
+= 1.6.1 =
+* Corrected Search Appearance export to use Google’s required two-step query; removed the unsupported Discover Generative AI device request; and built sitemap detail exports from the detailed Sitemaps.list response.
+* Added safe retry/backoff for temporary TLS, cURL and Google 5xx failures without disabling SSL certificate verification; failed transient URL inspections remain queued instead of being saved as final errors.
+* Added background URL Inspection continuation through WP-Cron, quota-aware scheduling, retry scheduling and a batch lock to avoid concurrent inspections. Low-traffic sites may configure a real server cron for reliable execution.
+* Improved Core Web Vitals setup guidance and CrUX API diagnostics; cache entries are separated by API-key fingerprint so replacing a key cannot reuse old results.
+* Refreshed the admin dashboard with quick navigation, a guided setup path, collapsible advanced settings, clearer API-key instructions and URL inspection progress/background status.
 
 = 1.6.0 =
 * Expanded Search Analytics exports to all supported search types: web, image, video, news, Discover, Google News and webMultimodal, using only dimensions supported by each report type. Query-level exports are skipped where Google does not provide query breakdowns.
@@ -133,6 +140,9 @@ The optional MCP endpoint runs on the site's own WordPress REST API. When the ad
 * Expanded readme documentation for privacy and external services.
 
 == Upgrade Notice ==
+
+= 1.6.1 =
+Maintenance update with Search Appearance/sitemap export fixes, safe retry/backoff for transient errors, background URL Inspection via WP-Cron, improved Core Web Vitals diagnostics, and a refreshed admin dashboard.
 
 = 1.6.0 =
 The Search Console reports and ZIP export are substantially expanded. Existing stored URL Inspection data remains available; complete raw details are stored from new inspections onward. The first comprehensive export may inspect up to 1,900 queued URLs under Google's daily per-property quota.

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Eskandari Analytics Connector for MCP
  * Description: Connect Google Analytics 4, Search Console, and WordPress data to MCP clients.
- * Version: 1.6.0
+ * Version: 1.6.1
  * Author: Mohammad Amin Eskandari
  * Requires at least: 6.2
  * Requires PHP: 7.4
@@ -13,7 +13,7 @@
 
 if (!defined('ABSPATH')) { exit; }
 
-if (!defined('EACM_VERSION')) { define('EACM_VERSION', '1.6.0'); }
+if (!defined('EACM_VERSION')) { define('EACM_VERSION', '1.6.1'); }
 if (!defined('EACM_FILE')) { define('EACM_FILE', __FILE__); }
 if (!defined('EACM_DIR')) { define('EACM_DIR', plugin_dir_path(__FILE__)); }
 if (!defined('EACM_URL')) { define('EACM_URL', plugin_dir_url(__FILE__)); }
@@ -68,9 +68,14 @@ final class EACM_Plugin {
      */
     private function migrate_settings() {
         $installed = get_option('eacm_plugin_version', get_option('epc_plugin_version', ''));
-        $legacy_settings = get_option('epc11_settings', null);
         $current_settings = get_option(EACM_OPTION, null);
+        $tables_migrated = (bool) get_option('eacm_legacy_tables_migrated');
 
+        if ($installed === EACM_VERSION && is_array($current_settings) && $tables_migrated) {
+            return;
+        }
+
+        $legacy_settings = get_option('epc11_settings', null);
         if (is_array($legacy_settings)) {
             $settings = is_array($current_settings) ? array_merge($legacy_settings, $current_settings) : $legacy_settings;
         } else {
@@ -98,17 +103,23 @@ final class EACM_Plugin {
             'selector_joinchat' => '',
             'selector_form' => '',
         );
-        $settings = array_merge($defaults, $settings);
-        update_option(EACM_OPTION, $settings, false);
+        $merged = array_merge($defaults, $settings);
+        if ($current_settings !== $merged) {
+            update_option(EACM_OPTION, $merged, false);
+        }
 
-        if ($installed !== EACM_VERSION || !get_option('eacm_legacy_tables_migrated')) {
+        if ($installed !== EACM_VERSION || !$tables_migrated) {
             if (self::install_storage()) {
                 update_option('eacm_legacy_tables_migrated', 1, false);
             }
         }
 
-        update_option('eacm_plugin_version', EACM_VERSION, false);
-        update_option('eacm_db_version', EACM_DB_VERSION, false);
+        if ($installed !== EACM_VERSION) {
+            update_option('eacm_plugin_version', EACM_VERSION, false);
+        }
+        if (get_option('eacm_db_version') !== EACM_DB_VERSION) {
+            update_option('eacm_db_version', EACM_DB_VERSION, false);
+        }
     }
 
     /** Create namespaced tables and copy legacy rows once; legacy tables are retained. */
@@ -228,6 +239,7 @@ final class EACM_Plugin {
     public static function deactivate() {
         wp_clear_scheduled_hook('eacm_daily_housekeeping');
         wp_clear_scheduled_hook('epc_daily_housekeeping');
+        wp_clear_scheduled_hook('eacm_index_cron_process');
     }
 
     public function woocommerce_notice() {
