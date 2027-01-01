@@ -16,6 +16,7 @@ class EACM_Server {
         $this->index = $index;
         add_action('rest_api_init', array($this, 'register_routes'));
         add_filter('rest_pre_serve_request', array($this, 'cors_headers'), 10, 4);
+        add_action('wp_ajax_eacm_mcp_test', array($this, 'ajax_test'));
     }
 
     public function register_routes() {
@@ -71,6 +72,16 @@ class EACM_Server {
         $auth = trim((string) $request->get_header('authorization'));
         if (!$auth && isset($_SERVER['HTTP_AUTHORIZATION']) && is_string($_SERVER['HTTP_AUTHORIZATION'])) { $auth = trim((string) wp_unslash($_SERVER['HTTP_AUTHORIZATION'])); }
         if (!$auth && isset($_SERVER['REDIRECT_HTTP_AUTHORIZATION']) && is_string($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])) { $auth = trim((string) wp_unslash($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])); }
+        if (!$auth && function_exists('getallheaders')) {
+            foreach ((array) getallheaders() as $hk => $hv) {
+                if (strtolower((string) $hk) === 'authorization' && is_string($hv) && trim($hv) !== '') { $auth = trim($hv); break; }
+            }
+        }
+        if (!$auth && function_exists('apache_request_headers')) {
+            foreach ((array) apache_request_headers() as $hk => $hv) {
+                if (strtolower((string) $hk) === 'authorization' && is_string($hv) && trim($hv) !== '') { $auth = trim($hv); break; }
+            }
+        }
         if (!preg_match('/^Bearer\s+([A-Za-z0-9_\-]+)$/i', $auth, $matches)) {
             return new WP_Error('eacm_mcp_auth', 'هدر Authorization از نوع Bearer لازم است.', array('status' => 401));
         }
@@ -104,7 +115,8 @@ class EACM_Server {
             header('Access-Control-Allow-Origin: ' . esc_url_raw($origin));
             header('Vary: Origin', false);
             header('Access-Control-Allow-Methods: POST, OPTIONS');
-            header('Access-Control-Allow-Headers: Authorization, Content-Type, MCP-Protocol-Version');
+            header('Access-Control-Allow-Headers: Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID');
+            header('Access-Control-Expose-Headers: MCP-Protocol-Version, Mcp-Session-Id');
             header('Access-Control-Max-Age: 600');
         }
         header('Cache-Control: no-store, private');
@@ -123,27 +135,17 @@ class EACM_Server {
         return $this->response(array('jsonrpc' => '2.0', 'id' => $id, 'error' => array('code' => (int) $code, 'message' => (string) $message)), $status);
     }
 
-    public function handle_request($request) {
-        $method = strtoupper($request->get_method());
-        if ($method === 'GET') {
-            return $this->response(array('error' => 'MCP Streamable HTTP endpoint does not provide a standalone GET/SSE stream. Send JSON-RPC requests by POST.'), 405);
-        }
-        if ($method === 'OPTIONS') { return $this->response(null, 204); }
-        if ($method !== 'POST') { return $this->response(array('error' => 'Method not allowed'), 405); }
-        $body = $request->get_json_params();
+    private function process_single_rpc($body) {
         if (!is_array($body) || !isset($body['jsonrpc']) || $body['jsonrpc'] !== '2.0' || empty($body['method']) || !is_string($body['method'])) {
-            return $this->rpc_error(isset($body['id']) ? $body['id'] : null, -32600, 'Invalid JSON-RPC request.', 400);
+            return array('payload' => array('jsonrpc' => '2.0', 'id' => isset($body['id']) ? $body['id'] : null, 'error' => array('code' => -32600, 'message' => 'Invalid JSON-RPC request.')), 'status' => 400, 'notification' => false);
         }
-        if (strlen(wp_json_encode($body)) > 1048576) { return $this->rpc_error(isset($body['id']) ? $body['id'] : null, -32600, 'Request body exceeds 1 MB.', 413); }
         $id = array_key_exists('id', $body) ? $body['id'] : null;
         $method_name = $body['method'];
         $params = isset($body['params']) && is_array($body['params']) ? $body['params'] : array();
 
-        if ($method_name === 'notifications/initialized' || (strpos($method_name, 'notifications/') === 0 && !array_key_exists('id', $body))) {
-            return $this->response(null, 202);
+        if ($method_name === 'notifications/initialized' || (strpos($method_name, 'notifications/') === 0 && !array_key_exists('id', $body)) || !array_key_exists('id', $body)) {
+            return array('payload' => null, 'status' => 202, 'notification' => true);
         }
-        if (!array_key_exists('id', $body)) { return $this->response(null, 202); }
-
         if ($method_name === 'initialize') {
             $client_version = isset($params['protocolVersion']) ? (string) $params['protocolVersion'] : '2025-03-26';
             $supported = array('2025-03-26', '2025-06-18', '2025-11-25');
@@ -152,38 +154,120 @@ class EACM_Server {
                 'protocolVersion' => $version,
                 'capabilities' => array('tools' => array('listChanged' => false), 'resources' => array('subscribe' => false, 'listChanged' => false)),
                 'serverInfo' => array('name' => 'eskandari-analytics-connector-for-mcp', 'version' => EACM_VERSION),
-                'instructions' => 'Eskandari Analytics Connector for MCP provides authenticated, read-mostly access to public WordPress content, GA4, Search Console (performance, URL index status per coverage state, rich results, sitemaps, HTTPS) and Core Web Vitals (CrUX), and aggregate site events. Index/rich-result figures are rebuilt from URL Inspection results and cover only inspected URLs: check search_console_index_scan(status) for progress first. WooCommerce product and order tools are included only when WooCommerce is active. Customer personal data, WordPress secrets, raw options, user passwords, plugin/theme editing, arbitrary SQL, and shell execution are not exposed. Content write tools are available only when enabled by a site administrator.',
+                'instructions' => 'Eskandari Analytics Connector for MCP provides authenticated, read-mostly access to public WordPress content, GA4, Search Console (performance, URL index status per coverage state, rich results, sitemaps, HTTPS) and Core Web Vitals (CrUX), and aggregate site events (clicks, impressions, CTR). Index/rich-result figures are rebuilt from URL Inspection results and cover only inspected URLs: check search_console_index_scan(status) for progress first. WooCommerce product and order tools are included only when WooCommerce is active.',
             );
-            return $this->response(array('jsonrpc' => '2.0', 'id' => $id, 'result' => $result));
+            return array('payload' => array('jsonrpc' => '2.0', 'id' => $id, 'result' => $result), 'status' => 200, 'notification' => false, 'protocol_version' => $version);
         }
-        if ($method_name === 'ping') { return $this->response(array('jsonrpc' => '2.0', 'id' => $id, 'result' => new stdClass())); }
+        if ($method_name === 'ping') {
+            return array('payload' => array('jsonrpc' => '2.0', 'id' => $id, 'result' => new stdClass()), 'status' => 200, 'notification' => false);
+        }
         if ($method_name === 'tools/list') {
-            return $this->response(array('jsonrpc' => '2.0', 'id' => $id, 'result' => array('tools' => $this->tool_definitions())));
+            return array('payload' => array('jsonrpc' => '2.0', 'id' => $id, 'result' => array('tools' => $this->tool_definitions())), 'status' => 200, 'notification' => false);
         }
         if ($method_name === 'tools/call') {
             $tool = isset($params['name']) ? sanitize_key($params['name']) : '';
-            $args = isset($params['arguments']) && is_array($params['arguments']) ? $params['arguments'] : array();
+            $args = isset($params['arguments']) && is_array($params['arguments']) ? $this->normalize_tool_args($params['arguments']) : array();
             $known = array_column($this->tool_definitions(), 'name');
-            if (!in_array($tool, $known, true)) {
-                $result = $this->tool_error('ابزار ناشناخته است یا در تنظیمات فعلی فعال نیست.');
-            } else {
-                $result = $this->call_tool($tool, $args);
-            }
-            return $this->response(array('jsonrpc' => '2.0', 'id' => $id, 'result' => $result));
+            $result = in_array($tool, $known, true)
+                ? $this->call_tool($tool, $args)
+                : $this->tool_error('ابزار ناشناخته است یا در تنظیمات فعلی فعال نیست.');
+            return array('payload' => array('jsonrpc' => '2.0', 'id' => $id, 'result' => $result), 'status' => 200, 'notification' => false);
         }
         if ($method_name === 'resources/list') {
-            return $this->response(array('jsonrpc' => '2.0', 'id' => $id, 'result' => array('resources' => array(
-                array('uri' => home_url('/'), 'name' => 'WordPress site overview', 'description' => 'Basic, non-secret site metadata; use site_overview for details.', 'mimeType' => 'text/uri-list')
-            ))));
+            return array('payload' => array('jsonrpc' => '2.0', 'id' => $id, 'result' => array('resources' => array(
+                array('uri' => home_url('/'), 'name' => 'WordPress site overview', 'description' => 'Basic, non-secret site metadata; use site_overview for details.', 'mimeType' => 'application/json')
+            ))), 'status' => 200, 'notification' => false);
         }
         if ($method_name === 'resources/read') {
             $uri = isset($params['uri']) ? (string) $params['uri'] : '';
-            if ($uri !== home_url('/')) { return $this->rpc_error($id, -32602, 'Unknown resource URI.'); }
+            if ($uri !== home_url('/')) {
+                return array('payload' => array('jsonrpc' => '2.0', 'id' => $id, 'error' => array('code' => -32602, 'message' => 'Unknown resource URI.')), 'status' => 200, 'notification' => false);
+            }
             $data = $this->site_overview();
-            return $this->response(array('jsonrpc' => '2.0', 'id' => $id, 'result' => array('contents' => array(array('uri' => $uri, 'mimeType' => 'application/json', 'text' => wp_json_encode($data, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT))))));
+            return array('payload' => array('jsonrpc' => '2.0', 'id' => $id, 'result' => array('contents' => array(array('uri' => $uri, 'mimeType' => 'application/json', 'text' => wp_json_encode($data, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT))))), 'status' => 200, 'notification' => false);
         }
-        return $this->rpc_error($id, -32601, 'Method not found: ' . sanitize_text_field($method_name));
+        return array('payload' => array('jsonrpc' => '2.0', 'id' => $id, 'error' => array('code' => -32601, 'message' => 'Method not found: ' . sanitize_text_field($method_name))), 'status' => 200, 'notification' => false);
     }
+
+    private function normalize_tool_args($args) {
+        $int_keys = array('post_id', 'product_id', 'limit', 'page', 'samples', 'max_urls', 'ttl_days', 'pages_limit');
+        foreach ($int_keys as $k) {
+            if (isset($args[$k]) && is_string($args[$k]) && is_numeric($args[$k])) {
+                $args[$k] = (int) $args[$k];
+            }
+        }
+        return $args;
+    }
+
+    public function handle_request($request) {
+        $method = strtoupper($request->get_method());
+        if ($method === 'GET') {
+            $resp = $this->response(array('error' => 'MCP Streamable HTTP endpoint does not provide a standalone GET/SSE stream. Send JSON-RPC requests by POST.'), 405);
+            $resp->header('Allow', 'POST, OPTIONS');
+            return $resp;
+        }
+        if ($method === 'OPTIONS') { return $this->response(null, 204); }
+        if ($method !== 'POST') {
+            $resp = $this->response(array('error' => 'Method not allowed'), 405);
+            $resp->header('Allow', 'POST, OPTIONS');
+            return $resp;
+        }
+        $raw = (string) $request->get_body();
+        if (strlen($raw) > 1048576) { return $this->rpc_error(null, -32600, 'Request body exceeds 1 MB.', 413); }
+        $body = $request->get_json_params();
+        if (!is_array($body)) {
+            $body = json_decode($raw, true);
+        }
+        if (!is_array($body)) {
+            return $this->rpc_error(null, -32700, 'Parse error: invalid JSON payload.', 400);
+        }
+
+        // Support JSON-RPC 2.0 batch requests (indexed array of request objects).
+        if (array_values($body) === $body) {
+            if (empty($body)) { return $this->rpc_error(null, -32600, 'Invalid Request: empty batch.', 400); }
+            $responses = array();
+            $proto = '';
+            foreach (array_slice($body, 0, 20) as $item) {
+                $res = $this->process_single_rpc($item);
+                if (!empty($res['protocol_version'])) { $proto = $res['protocol_version']; }
+                if (!$res['notification'] && $res['payload'] !== null) {
+                    $responses[] = $res['payload'];
+                }
+            }
+            if (!$responses) { return $this->response(null, 202); }
+            $resp = $this->response($responses, 200);
+            if ($proto) { $resp->header('MCP-Protocol-Version', $proto); }
+            return $resp;
+        }
+
+        $res = $this->process_single_rpc($body);
+        $resp = $this->response($res['payload'], $res['status']);
+        if (!empty($res['protocol_version'])) { $resp->header('MCP-Protocol-Version', $res['protocol_version']); }
+        return $resp;
+    }
+
+    public function ajax_test() {
+        if (!current_user_can('manage_options')) { wp_send_json_error(array('message' => 'دسترسی غیرمجاز.'), 403); }
+        check_ajax_referer('eacm_index_nonce', 'nonce');
+        $cfg = $this->config();
+        $tools = $this->tool_definitions();
+        $auth_ok = !empty($cfg['enabled']) && !empty($cfg['token_hash']);
+        wp_send_json_success(array(
+            'endpoint' => rest_url(EACM_REST_NS . '/mcp'),
+            'enabled' => (bool) $cfg['enabled'],
+            'token_configured' => (bool) $cfg['token_hash'],
+            'write_enabled' => (bool) $cfg['write_enabled'],
+            'private_read' => (bool) $cfg['private_read'],
+            'tool_count' => count($tools),
+            'tools' => array_column($tools, 'name'),
+            'protocol_versions' => array('2025-03-26', '2025-06-18', '2025-11-25'),
+            'ready' => $auth_ok,
+            'message' => $auth_ok
+                ? 'درگاه MCP فعال و آماده اتصال است (' . count($tools) . ' ابزار فعال).'
+                : (!$cfg['enabled'] ? 'درگاه MCP خاموش است؛ تیک «فعال‌بودن درگاه MCP» را بزنید و تنظیمات را ذخیره کنید.' : 'توکن MCP ساخته نشده است؛ روی دکمه «ساخت توکن MCP» کلیک کنید.'),
+        ));
+    }
+
 
     private function tool_definitions() {
         $any_types = array('type' => 'array', 'items' => array('type' => 'string'));
@@ -610,7 +694,7 @@ class EACM_Server {
         $table = $wpdb->prefix . 'eacm_events';
         $exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
         if ($exists !== $table) { return array('items' => array(), 'count' => 0, 'note' => 'جدول رویدادها موجود نیست.'); }
-        $sql = $wpdb->prepare("SELECT event_date, event_type, page_path, product_id, COUNT(*) AS event_count FROM %i WHERE event_date >= %s AND event_date <= %s GROUP BY event_date, event_type, page_path, product_id ORDER BY event_date DESC, event_count DESC LIMIT %d", $table, $range['from'], $range['to'], $limit);
+        $sql = $wpdb->prepare("SELECT event_date, event_type, element_label, page_path, product_id, SUM(CASE WHEN interaction = 'click' OR interaction = '' OR interaction IS NULL THEN 1 ELSE 0 END) AS clicks, SUM(CASE WHEN interaction = 'impression' THEN 1 ELSE 0 END) AS impressions, COUNT(*) AS event_count FROM %i WHERE event_date >= %s AND event_date <= %s GROUP BY event_date, event_type, element_label, page_path, product_id ORDER BY event_date DESC, clicks DESC, impressions DESC LIMIT %d", $table, $range['from'], $range['to'], $limit);
         $rows = $wpdb->get_results($sql, ARRAY_A);
         return array('date_from' => $range['from'], 'date_to' => $range['to'], 'items' => $rows ? $rows : array(), 'count' => $rows ? count($rows) : 0, 'truncated' => $rows && count($rows) >= $limit, 'personal_data_included' => false);
     }

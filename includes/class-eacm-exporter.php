@@ -759,6 +759,21 @@ class EACM_Exporter {
             'scope_note' => 'این خروجی بر پایه URLهای کشف‌شده در سایت‌مپ، Search Analytics و محتوای وردپرس است؛ معادل فهرست کامل و داخلی گوگل از همه URLهای شناخته‌شده نیست.',
         ));
         if (!$this->write_index_detail_reports($job)) { return new WP_Error('eacm_index_details_write', 'نوشتن فایل‌های جزئیات بازرسی URL ناموفق بود.'); }
+        if ($this->index && method_exists($this->index, 'export_section_csv_string')) {
+            $extra_sections = array(
+                'rich_product_snippets.csv' => 'product_snippets',
+                'rich_merchant_listings.csv' => 'merchant_listings',
+                'rich_breadcrumbs.csv' => 'breadcrumbs',
+                'https_issues_urls.csv' => 'https',
+                'canonical_mismatches.csv' => 'canonical',
+            );
+            foreach ($extra_sections as $fname => $sec) {
+                $csv_data = $this->index->export_section_csv_string($sec);
+                if ($this->write_file($job['dir'] . '/' . $fname, $csv_data)) {
+                    $job['files'][$fname] = max(0, substr_count($csv_data, "\n") - 1);
+                }
+            }
+        }
 
         $job['index_summary'] = array('queue' => $summary['queue'], 'indexed_vs_not' => isset($summary['indexed_vs_not']) ? $summary['indexed_vs_not'] : array());
         if (!empty($summary['queue']['never_inspected'])) { $job['notes'][] = 'index: ' . $summary['queue']['never_inspected'] . ' URL هنوز بررسی نشده است؛ آمار Pages فقط URLهای بررسی‌شده را پوشش می‌دهد.'; }
@@ -908,7 +923,7 @@ class EACM_Exporter {
         $page = (int) $job['sales_page'];
         $orders = wc_get_orders(array(
             'limit' => 50,
-            'paged' => $page,
+            'page' => $page,
             'paginate' => false,
             'orderby' => 'date',
             'order' => 'ASC',
@@ -1022,13 +1037,19 @@ class EACM_Exporter {
     private function process_events(&$job) {
         global $wpdb;
         $table = $wpdb->prefix . 'eacm_events';
-        $daily = $wpdb->get_results($wpdb->prepare("SELECT event_date AS date, event_type, COUNT(*) AS event_count FROM %i WHERE event_date BETWEEN %s AND %s GROUP BY event_date,event_type ORDER BY event_date,event_type", $table, $job['from'], $job['to']), ARRAY_A);
-        $pages = $wpdb->get_results($wpdb->prepare("SELECT event_type,page_path,product_id,COUNT(*) AS event_count FROM %i WHERE event_date BETWEEN %s AND %s GROUP BY event_type,page_path,product_id ORDER BY event_count DESC", $table, $job['from'], $job['to']), ARRAY_A);
-        $daily_written = $this->write_csv($job['dir'] . '/site_events_daily.csv', array('date','event_type','event_count'), is_array($daily) ? $daily : array(), true);
-        $pages_written = $this->write_csv($job['dir'] . '/site_events_pages.csv', array('event_type','page_path','product_id','event_count'), is_array($pages) ? $pages : array(), true);
+        $daily = $wpdb->get_results($wpdb->prepare("SELECT event_date AS date, event_type, SUM(CASE WHEN interaction = 'click' OR interaction = '' OR interaction IS NULL THEN 1 ELSE 0 END) AS clicks, SUM(CASE WHEN interaction = 'impression' THEN 1 ELSE 0 END) AS impressions, COUNT(*) AS event_count FROM %i WHERE event_date BETWEEN %s AND %s GROUP BY event_date,event_type ORDER BY event_date,event_type", $table, $job['from'], $job['to']), ARRAY_A);
+        $pages = $wpdb->get_results($wpdb->prepare("SELECT event_type, element_label, page_path, product_id, SUM(CASE WHEN interaction = 'click' OR interaction = '' OR interaction IS NULL THEN 1 ELSE 0 END) AS clicks, SUM(CASE WHEN interaction = 'impression' THEN 1 ELSE 0 END) AS impressions, COUNT(*) AS event_count FROM %i WHERE event_date BETWEEN %s AND %s GROUP BY event_type,element_label,page_path,product_id ORDER BY clicks DESC, impressions DESC", $table, $job['from'], $job['to']), ARRAY_A);
+        $summary_rows = array();
+        foreach ((array) $pages as $pr) {
+            $c = (int) $pr['clicks']; $imp = (int) $pr['impressions'];
+            $pr['ctr_pct'] = $imp > 0 ? round(($c / $imp) * 100, 1) : '';
+            $summary_rows[] = $pr;
+        }
+        $daily_written = $this->write_csv($job['dir'] . '/site_events_daily.csv', array('date','event_type','clicks','impressions','event_count'), is_array($daily) ? $daily : array(), true);
+        $pages_written = $this->write_csv($job['dir'] . '/site_events_pages.csv', array('event_type','element_label','page_path','product_id','clicks','impressions','ctr_pct','event_count'), $summary_rows, true);
         if (!$daily_written || !$pages_written) { return new WP_Error('eacm_events_write', 'نوشتن فایل‌های رویداد ناموفق بود.'); }
         $job['files']['site_events_daily.csv'] = is_array($daily) ? count($daily) : 0;
-        $job['files']['site_events_pages.csv'] = is_array($pages) ? count($pages) : 0;
+        $job['files']['site_events_pages.csv'] = count($summary_rows);
         $job['sources']['site_events'] = 'success';
         return true;
     }
@@ -1053,8 +1074,8 @@ class EACM_Exporter {
             'product_sales.csv' => array('product_id','variation_id','sku','product_name','quantity','items_subtotal','items_total','discount','refunded_items'),
             'category_sales.csv' => array('category_id','category_name','quantity','items_total'),
             'sales_channels.csv' => array('source','medium','orders','revenue','refunds'),
-            'site_events_daily.csv' => array('date','event_type','event_count'),
-            'site_events_pages.csv' => array('event_type','page_path','product_id','event_count'),
+            'site_events_daily.csv' => array('date','event_type','clicks','impressions','event_count'),
+            'site_events_pages.csv' => array('event_type','element_label','page_path','product_id','clicks','impressions','ctr_pct','event_count'),
         );
     }
 
@@ -1158,6 +1179,7 @@ class EACM_Exporter {
             $this->write_text($job['dir'] . '/summary/executive_summary.md', $this->summary_markdown($overview)),
             $this->write_text($job['dir'] . '/README_FA.md', $this->readme_markdown($overview)),
             $this->write_text($job['dir'] . '/AI_ANALYSIS_GUIDE.md', $this->ai_guide()),
+            $this->write_text($job['dir'] . '/summary/full_analysis_digest.md', $this->full_analysis_digest($overview, $key_metrics)),
         );
         if (in_array(false, $summary_files_written, true)) { return new WP_Error('eacm_report_write', 'نوشتن یکی از فایل‌های تکمیلی گزارش ناموفق بود.'); }
         $zip_path = $job['dir'] . '/Site_Analytics_Report_' . $job['days'] . 'D_' . str_replace('-', '', $job['to']) . '.zip';
@@ -1328,9 +1350,8 @@ class EACM_Exporter {
         header('Content-Disposition: attachment; filename="' . sanitize_file_name(basename($zip_path)) . '"');
         header('Content-Length: ' . filesize($zip_path));
         readfile($zip_path);
-        wp_delete_file($zip_path);
-        $this->remove_dir($job_directory);
-        delete_transient('eacm_export_' . $job_id);
+        // Keep the file briefly so interrupted downloads or browser retries succeed.
+        // Abandoned folders older than 24 hours are removed by eacm_daily_housekeeping.
         exit;
     }
 
@@ -1345,6 +1366,8 @@ class EACM_Exporter {
         wp_send_json_success(array('message' => 'گزارش لغو شد.'));
     }
 
+    public function cleanup_directory($directory) { $this->remove_dir($directory); }
+
     private function remove_dir($directory) {
         if (!$directory || !is_dir($directory)) { return; }
         $uploads = wp_upload_dir();
@@ -1355,6 +1378,78 @@ class EACM_Exporter {
         }
         $filesystem = $this->filesystem();
         if ($filesystem) { $filesystem->delete($real_directory, true); }
+    }
+
+
+    private function full_analysis_digest($overview, $key_metrics) {
+        $lines = array(
+            '# گزارش تحلیلی جامع سایت (Full AI Analysis Digest)',
+            '',
+            '- **سایت:** ' . $overview['project'] . ' (' . $overview['site_url'] . ')',
+            '- **بازه زمانی:** ' . $overview['report_period']['from'] . ' تا ' . $overview['report_period']['to_requested'] . ' (' . $overview['report_period']['days_requested'] . ' روز)',
+            '- **بازه Search Console (America/Los_Angeles):** ' . $overview['search_console_period']['from'] . ' تا ' . $overview['search_console_period']['to_requested'],
+            '- **نسخه افزونه:** ' . EACM_VERSION,
+            '',
+            '## شاخص‌های کلیدی (Key Metrics)',
+            '- GSC Clicks (جمع روزانه): ' . ($key_metrics['gsc_clicks_sum_daily'] !== null ? number_format_i18n($key_metrics['gsc_clicks_sum_daily']) : '—'),
+            '- GSC Impressions (جمع روزانه): ' . ($key_metrics['gsc_impressions_sum_daily'] !== null ? number_format_i18n($key_metrics['gsc_impressions_sum_daily']) : '—'),
+            '- GA4 Sessions (جمع روزانه): ' . ($key_metrics['ga4_sessions_sum_daily'] !== null ? number_format_i18n($key_metrics['ga4_sessions_sum_daily']) : '—'),
+            '- GA4 Page Views: ' . ($key_metrics['ga4_page_views_sum_daily'] !== null ? number_format_i18n($key_metrics['ga4_page_views_sum_daily']) : '—'),
+            '- WooCommerce Paid Orders: ' . ($key_metrics['woocommerce_paid_orders'] !== null ? number_format_i18n($key_metrics['woocommerce_paid_orders']) : '—'),
+            '- WooCommerce Net Received: ' . ($key_metrics['woocommerce_net_received_sum'] !== null ? $key_metrics['woocommerce_net_received_sum'] : '—'),
+            '',
+        );
+        if ($this->index) {
+            $sum = $this->index->summary(10);
+            $q = $sum['queue'];
+            $lines[] = '## وضعیت ایندکس و Pages';
+            $lines[] = '- کل URLهای کشف‌شده در صف: ' . (int) $q['total_urls'];
+            $lines[] = '- بازرسی‌شده موفق: ' . (int) $q['inspected_ok'];
+            $lines[] = '- بررسی‌نشده: ' . (int) $q['never_inspected'];
+            $lines[] = '- خطادار: ' . (int) $q['inspection_failed'];
+            if (!empty($sum['indexed_vs_not'])) {
+                $lines[] = '- درصد ایندکس‌شده (از میان بررسی‌شده‌ها): ' . $sum['indexed_vs_not']['indexed_percent'] . '%';
+            }
+            if (!empty($sum['by_coverage_state'])) {
+                $lines[] = '';
+                $lines[] = '### تفکیک وضعیت پوشش (Coverage States)';
+                foreach ($sum['by_coverage_state'] as $row) {
+                    $lines[] = '- **' . $row['label_fa'] . '** (`' . $row['coverage_state'] . '` / ' . $row['verdict'] . '): ' . (int) $row['count'] . ' URL (' . $row['percent'] . '%)';
+                }
+            }
+            if (!empty($sum['canonical'])) {
+                $lines[] = '';
+                $lines[] = '### وضعیت Canonical';
+                $lines[] = '- عدم تطابق Canonical گوگل و کاربر: ' . (int) $sum['canonical']['google_chose_different_canonical'];
+                $lines[] = '- صفحات بدون Canonical اعلام‌شده: ' . (int) $sum['canonical']['no_user_declared_canonical'];
+            }
+            if (!empty($sum['https'])) {
+                $lines[] = '';
+                $lines[] = '### وضعیت HTTPS';
+                $lines[] = '- URLهای http:// در صف: ' . (int) $sum['https']['http_urls_in_queue'];
+                $lines[] = '- Canonical گوگل روی http://: ' . (int) $sum['https']['google_canonical_is_http'];
+                $lines[] = '- URLهای سایت‌مپ روی http://: ' . (int) $sum['https']['sitemap_urls_http'];
+            }
+            if (!empty($sum['rich_results']['types'])) {
+                $lines[] = '';
+                $lines[] = '### ریچ‌ریزالت‌ها (Product Snippets, Merchant Listings, Breadcrumbs, ...)';
+                foreach ($sum['rich_results']['types'] as $t) {
+                    $top = !empty($t['issues'][0]) ? ' | مشکل رایج: ' . $t['issues'][0]['severity'] . ' - ' . $t['issues'][0]['message'] . ' (' . $t['issues'][0]['items'] . ')' : '';
+                    $lines[] = '- **' . $t['type'] . '**: ' . $t['urls'] . ' URL، معتبر: ' . $t['valid_items'] . '، با خطا: ' . $t['items_with_errors'] . '، با هشدار: ' . $t['items_with_warnings'] . $top;
+                }
+            }
+        }
+        $lines[] = '';
+        $lines[] = '## فایل‌های کلیدی داخل این ZIP';
+        foreach ($overview['file_rows'] as $fname => $cnt) {
+            $lines[] = '- `' . $fname . '`: ' . (int) $cnt . ' ردیف';
+        }
+        if (!empty($overview['notes'])) {
+            $lines[] = '';
+            $lines[] = '## هشدارها و محدودیت‌ها';
+            foreach ($overview['notes'] as $note) { $lines[] = '- ' . $note; }
+        }
+        return implode("\n", $lines);
     }
 
 }

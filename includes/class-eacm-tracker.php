@@ -2,8 +2,18 @@
 if (!defined('ABSPATH')) { exit; }
 
 class EACM_Tracker {
+    public function __construct() {
+        add_action('wp_ajax_eacm_tracker_discover', array($this, 'ajax_discover'));
+        add_action('wp_ajax_eacm_tracker_stats', array($this, 'ajax_stats'));
+        add_action('wp_ajax_eacm_tracker_apply_selectors', array($this, 'ajax_apply_selectors'));
+    }
+
     private function allowed_event_types() {
-        return array('call_click', 'price_inquiry_click', 'whatsapp_click', 'joinchat_click', 'form_submit_attempt', 'custom_click');
+        return array('call_click', 'price_inquiry_click', 'whatsapp_click', 'joinchat_click', 'form_submit_attempt', 'custom_click', 'section_impression');
+    }
+
+    private function allowed_interactions() {
+        return array('click', 'impression');
     }
 
     public function register_routes() {
@@ -17,6 +27,14 @@ class EACM_Tracker {
                 'validate_callback' => array($this, 'validate_event_type'),
                 'sanitize_callback' => 'sanitize_key',
             ),
+            'interaction' => array(
+                'required' => false,
+                'type' => 'string',
+                'default' => 'click',
+                'validate_callback' => array($this, 'validate_interaction'),
+                'sanitize_callback' => 'sanitize_key',
+            ),
+            'element_label' => $this->string_argument(190),
             'page_path' => array(
                 'required' => false,
                 'type' => 'string',
@@ -56,9 +74,23 @@ class EACM_Tracker {
             'args' => $args,
         );
 
+        // Fresh nonce endpoint so full-page cached HTML never permanently breaks tracking.
+        $nonce_route = array(
+            'methods' => WP_REST_Server::READABLE,
+            'callback' => array($this, 'issue_nonce'),
+            'permission_callback' => '__return_true',
+        );
+
         foreach (array_unique(array(EACM_REST_NS, EACM_LEGACY_REST_NS, EACM_PREVIOUS_REST_NS)) as $namespace) {
             register_rest_route($namespace, '/event', $route);
+            register_rest_route($namespace, '/event-nonce', $nonce_route);
         }
+    }
+
+    public function issue_nonce() {
+        $response = rest_ensure_response(array('nonce' => wp_create_nonce('eacm_track_event')));
+        $response->header('Cache-Control', 'no-store, private, max-age=0');
+        return $response;
     }
 
     private function string_argument($max_length) {
@@ -67,12 +99,16 @@ class EACM_Tracker {
             'type' => 'string',
             'default' => '',
             'validate_callback' => function ($value) use ($max_length) { return is_string($value) && strlen($value) <= $max_length; },
-            'sanitize_callback' => function ($value) use ($max_length) { return substr(sanitize_text_field($value), 0, $max_length); },
+            'sanitize_callback' => function ($value) use ($max_length) { return mb_substr(sanitize_text_field($value), 0, $max_length); },
         );
     }
 
     public function validate_event_type($value) {
         return is_string($value) && in_array($value, $this->allowed_event_types(), true);
+    }
+
+    public function validate_interaction($value) {
+        return is_string($value) && in_array(strtolower($value), $this->allowed_interactions(), true);
     }
 
     public function sanitize_page_path($value) {
@@ -127,15 +163,16 @@ class EACM_Tracker {
             wp_localize_script('eacm-attribution', 'EACM_ATTRIBUTION', array('enabled' => true));
         }
 
-        // Do not load the event-tracking script or register its REST route when event tracking is off.
         if ($track_events) {
             $dependencies = array('wp-consent-api');
             if ($track_attribution) { $dependencies[] = 'eacm-attribution'; }
             wp_enqueue_script('eacm-tracking', EACM_URL . 'assets/tracking.js', $dependencies, EACM_VERSION, true);
             wp_localize_script('eacm-tracking', 'EACM_TRACK', array(
                 'endpoint' => esc_url_raw(rest_url(EACM_REST_NS . '/event')),
+                'nonceEndpoint' => esc_url_raw(rest_url(EACM_REST_NS . '/event-nonce')),
                 'nonce' => wp_create_nonce('eacm_track_event'),
                 'enabled' => true,
+                'trackImpressions' => true,
                 'selectors' => array(
                     'inquiry' => isset($settings['selector_inquiry']) ? $settings['selector_inquiry'] : '',
                     'call' => isset($settings['selector_call']) ? $settings['selector_call'] : '',
@@ -154,12 +191,15 @@ class EACM_Tracker {
         if (!$this->validate_event_type($event_type)) {
             return new WP_Error('eacm_event_type', 'نوع رویداد مجاز نیست.', array('status' => 400));
         }
+        $interaction = sanitize_key((string) $request->get_param('interaction'));
+        if (!$this->validate_interaction($interaction)) { $interaction = 'click'; }
+        $element_label = mb_substr(sanitize_text_field((string) $request->get_param('element_label')), 0, 190);
 
         $ip_value = isset($_SERVER['REMOTE_ADDR']) && is_string($_SERVER['REMOTE_ADDR']) ? wp_unslash($_SERVER['REMOTE_ADDR']) : '';
         $ip_address = sanitize_text_field($ip_value);
         $rate_key = 'eacm_evt_' . substr(hash_hmac('sha256', $ip_address, wp_salt('nonce')), 0, 24);
         $request_count = (int) get_transient($rate_key);
-        if ($request_count >= 120) {
+        if ($request_count >= 240) {
             return new WP_Error('eacm_rate_limit', 'تعداد درخواست بیش از حد مجاز است.', array('status' => 429));
         }
         set_transient($rate_key, $request_count + 1, 5 * MINUTE_IN_SECONDS);
@@ -169,13 +209,15 @@ class EACM_Tracker {
         $product_id = absint($request->get_param('product_id'));
         $utm = array();
         foreach (array('utm_source', 'utm_medium', 'utm_campaign') as $key) {
-            $utm[$key] = substr(sanitize_text_field((string) $request->get_param($key)), 0, 190);
+            $utm[$key] = mb_substr(sanitize_text_field((string) $request->get_param($key)), 0, 190);
         }
         $referrer_host = $this->sanitize_referrer_host($request->get_param('referrer_host'));
         $table = $wpdb->prefix . 'eacm_events';
 
         $inserted = $wpdb->insert($table, array(
             'event_type' => $event_type,
+            'interaction' => $interaction,
+            'element_label' => $element_label,
             'event_time' => current_time('mysql', true),
             'event_date' => current_time('Y-m-d'),
             'page_path' => $page_path,
@@ -185,7 +227,7 @@ class EACM_Tracker {
             'utm_medium' => $utm['utm_medium'],
             'utm_campaign' => $utm['utm_campaign'],
             'referrer_host' => $referrer_host,
-        ), array('%s', '%s', '%s', '%s', '%d', '%s', '%s', '%s', '%s', '%s'));
+        ), array('%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%s', '%s', '%s', '%s'));
 
         if (false === $inserted) {
             return new WP_Error('eacm_event_store_failed', 'ذخیره رویداد ناموفق بود.', array('status' => 500));
@@ -210,7 +252,7 @@ class EACM_Tracker {
         $out['session_id'] = preg_match('/^[a-f0-9]{32}$/i', $out['session_id']) ? strtolower($out['session_id']) : '';
         $out['referrer_host'] = $this->sanitize_referrer_host($out['referrer_host']);
         foreach (array('utm_source', 'utm_medium', 'utm_campaign') as $key) {
-            $out[$key] = substr($out[$key], 0, 190);
+            $out[$key] = mb_substr($out[$key], 0, 190);
         }
         return $out;
     }
@@ -229,5 +271,222 @@ class EACM_Tracker {
         if (!$order) { return; }
         $this->attach_attribution($order, array());
         $order->save();
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Auto-discovery & Clicks / Impressions summary                       */
+    /* ------------------------------------------------------------------ */
+
+    private function build_selector_for_node($node) {
+        if (!($node instanceof DOMElement)) { return ''; }
+        $tag = strtolower($node->tagName);
+        $id = trim($node->getAttribute('id'));
+        if ($id !== '' && preg_match('/^[a-zA-Z0-9_\-]+$/', $id)) {
+            return $tag . '#' . $id;
+        }
+        $classes = preg_split('/\s+/', trim($node->getAttribute('class')));
+        $clean = array();
+        foreach ((array) $classes as $cls) {
+            if ($cls !== '' && preg_match('/^[a-zA-Z0-9_\-]+$/', $cls) && strlen($cls) <= 45) {
+                $clean[] = '.' . $cls;
+            }
+            if (count($clean) >= 2) { break; }
+        }
+        return $clean ? ($tag . implode('', $clean)) : $tag;
+    }
+
+    public function discover_elements() {
+        $urls = array(home_url('/'));
+        if (class_exists('WooCommerce') && function_exists('wc_get_page_permalink')) {
+            $shop = wc_get_page_permalink('shop');
+            if ($shop && !in_array($shop, $urls, true)) { $urls[] = $shop; }
+            if (function_exists('wc_get_products')) {
+                $sample = wc_get_products(array('status' => 'publish', 'limit' => 1, 'return' => 'objects'));
+                if ($sample && is_array($sample)) {
+                    $p_url = get_permalink($sample[0]->get_id());
+                    if ($p_url && !in_array($p_url, $urls, true)) { $urls[] = $p_url; }
+                }
+            }
+        }
+        $found = array(
+            'call' => array(),
+            'whatsapp' => array(),
+            'joinchat' => array(),
+            'inquiry' => array(),
+            'form' => array(),
+        );
+        $elements = array();
+        $scanned = array();
+        $errors = array();
+        $inquiry_pattern = '/(استعلام|قیمت|مشاوره|سفارش|تماس با ما|درخواست قیمت|quote|inquiry|price|contact\s*us|callback)/iu';
+
+        foreach (array_slice($urls, 0, 3) as $url) {
+            $resp = wp_remote_get($url, array('timeout' => 15, 'sslverify' => true, 'redirection' => 3));
+            if (is_wp_error($resp)) {
+                $errors[] = $url . ': ' . $resp->get_error_message();
+                continue;
+            }
+            $code = (int) wp_remote_retrieve_response_code($resp);
+            $html = (string) wp_remote_retrieve_body($resp);
+            if ($code < 200 || $code >= 300 || $html === '') {
+                $errors[] = $url . ' (HTTP ' . $code . ')';
+                continue;
+            }
+            $scanned[] = $url;
+            $page_path = (string) wp_parse_url($url, PHP_URL_PATH);
+            if ($page_path === '') { $page_path = '/'; }
+
+            if (!class_exists('DOMDocument')) {
+                $errors[] = 'افزونه PHP DOM در این هاست فعال نیست.';
+                break;
+            }
+            $prev = libxml_use_internal_errors(true);
+            $dom = new DOMDocument();
+            $dom->loadHTML('<?xml encoding="UTF-8">' . $html);
+            libxml_clear_errors();
+            libxml_use_internal_errors($prev);
+            $xpath = new DOMXPath($dom);
+
+            $nodes = $xpath->query('//a | //button | //*[@role="button"] | //form');
+            if (!$nodes) { continue; }
+            foreach ($nodes as $node) {
+                if (!($node instanceof DOMElement)) { continue; }
+                $tag = strtolower($node->tagName);
+                $href = strtolower(trim($node->getAttribute('href')));
+                $cls = strtolower(trim($node->getAttribute('class')));
+                $label = trim(preg_replace('/\s+/u', ' ', (string) $node->getAttribute('aria-label') ?: $node->textContent));
+                $label = mb_substr($label, 0, 80);
+                $sel = $this->build_selector_for_node($node);
+                if ($sel === '') { continue; }
+
+                $cat = '';
+                if ($tag === 'form') {
+                    $cat = 'form';
+                    if ($label === '') { $label = 'Form (' . ($node->getAttribute('id') ?: $node->getAttribute('action') ?: 'form') . ')'; }
+                } elseif (strpos($href, 'tel:') === 0) {
+                    $cat = 'call';
+                } elseif (strpos($href, 'wa.me') !== false || strpos($href, 'whatsapp') !== false) {
+                    $cat = 'whatsapp';
+                } elseif (strpos($cls, 'joinchat') !== false || $node->hasAttribute('data-joinchat')) {
+                    $cat = 'joinchat';
+                } elseif ($label !== '' && preg_match($inquiry_pattern, $label)) {
+                    $cat = 'inquiry';
+                } elseif ($cls !== '' && preg_match('/(inquiry|quote|price[-_]?btn|whatsapp|call[-_]?btn|cta[-_]?btn)/i', $cls)) {
+                    $cat = strpos($cls, 'whatsapp') !== false ? 'whatsapp' : (strpos($cls, 'call') !== false ? 'call' : 'inquiry');
+                }
+                if ($cat === '') { continue; }
+
+                $key = $cat . '|' . $sel;
+                if (!isset($elements[$key])) {
+                    $elements[$key] = array(
+                        'category' => $cat,
+                        'selector' => $sel,
+                        'label' => $label !== '' ? $label : $sel,
+                        'sample_page' => $page_path,
+                        'count' => 1,
+                    );
+                } else {
+                    $elements[$key]['count']++;
+                }
+                if (!in_array($sel, $found[$cat], true) && count($found[$cat]) < 8) {
+                    $found[$cat][] = $sel;
+                }
+            }
+        }
+
+        $suggested = array();
+        foreach ($found as $cat => $sels) {
+            $suggested[$cat] = implode(', ', $sels);
+        }
+
+        return array(
+            'scanned_urls' => $scanned,
+            'elements' => array_values($elements),
+            'suggested_selectors' => $suggested,
+            'errors' => $errors,
+        );
+    }
+
+    public function stats_summary($days = 30) {
+        global $wpdb;
+        $table = $wpdb->prefix . 'eacm_events';
+        $days = max(1, min(365, (int) $days));
+        $from = gmdate('Y-m-d', time() - ($days - 1) * DAY_IN_SECONDS);
+        $to = gmdate('Y-m-d');
+
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT event_type, element_label, page_path,
+                SUM(CASE WHEN interaction = 'click' OR interaction = '' OR interaction IS NULL THEN 1 ELSE 0 END) AS clicks,
+                SUM(CASE WHEN interaction = 'impression' THEN 1 ELSE 0 END) AS impressions
+             FROM %i
+             WHERE event_date BETWEEN %s AND %s
+             GROUP BY event_type, element_label, page_path
+             ORDER BY clicks DESC, impressions DESC
+             LIMIT 100",
+            $table,
+            $from,
+            $to
+        ), ARRAY_A);
+
+        $totals = array('clicks' => 0, 'impressions' => 0);
+        $items = array();
+        foreach ((array) $rows as $r) {
+            $clicks = (int) $r['clicks'];
+            $impressions = (int) $r['impressions'];
+            $totals['clicks'] += $clicks;
+            $totals['impressions'] += $impressions;
+            $ctr = $impressions > 0 ? round(($clicks / $impressions) * 100, 1) : null;
+            $items[] = array(
+                'event_type' => $r['event_type'],
+                'element_label' => $r['element_label'] !== '' ? $r['element_label'] : '—',
+                'page_path' => $r['page_path'],
+                'clicks' => $clicks,
+                'impressions' => $impressions,
+                'ctr' => $ctr,
+            );
+        }
+        $totals['ctr'] = $totals['impressions'] > 0 ? round(($totals['clicks'] / $totals['impressions']) * 100, 1) : null;
+
+        return array(
+            'from' => $from,
+            'to' => $to,
+            'days' => $days,
+            'totals' => $totals,
+            'items' => $items,
+            'wp_consent_active' => function_exists('wp_has_consent'),
+        );
+    }
+
+    private function check_ajax() {
+        if (!current_user_can('manage_options')) { wp_send_json_error(array('message' => 'دسترسی غیرمجاز.'), 403); }
+        check_ajax_referer('eacm_index_nonce', 'nonce');
+    }
+
+    public function ajax_discover() {
+        $this->check_ajax();
+        $result = $this->discover_elements();
+        $stats = $this->stats_summary(30);
+        $result['stats'] = $stats;
+        wp_send_json_success($result);
+    }
+
+    public function ajax_stats() {
+        $this->check_ajax();
+        $days = isset($_POST['days']) && is_scalar($_POST['days']) ? absint(wp_unslash($_POST['days'])) : 30;
+        wp_send_json_success($this->stats_summary($days));
+    }
+
+    public function ajax_apply_selectors() {
+        $this->check_ajax();
+        $s = EACM_Security::settings();
+        $keys = array('inquiry', 'call', 'whatsapp', 'joinchat', 'form');
+        foreach ($keys as $k) {
+            if (isset($_POST['selector_' . $k]) && is_scalar($_POST['selector_' . $k])) {
+                $s['selector_' . $k] = sanitize_text_field(wp_unslash($_POST['selector_' . $k]));
+            }
+        }
+        update_option(EACM_OPTION, $s, false);
+        EACM_Security::log('tracker', 'success', 'سلکتورهای کشف‌شده برای رهگیری رویدادها ذخیره شدند.');
+        wp_send_json_success(array('message' => 'سلکتورها با موفقیت ذخیره و در رهگیری اعمال شدند.'));
     }
 }

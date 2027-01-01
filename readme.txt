@@ -4,7 +4,7 @@ Tags: analytics, google-analytics, search-console, mcp, woocommerce
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.6.1
+Stable tag: 1.6.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -38,6 +38,13 @@ Visitor event tracking and attribution are disabled by default. When enabled, th
 WooCommerce is required only for product and order reporting and order attribution.
 
 == Changelog ==
+
+= 1.6.2 =
+* Settings and database migrations now run only when the plugin or database version changes, instead of on every request.
+* Added daily housekeeping: removes abandoned export temp folders and activity logs older than 90 days.
+* Event tracking: added a fresh nonce endpoint so cached pages keep tracking working, WP Consent API support, element discovery for tracking selectors and a tracking statistics summary.
+* MCP: added JSON-RPC 2.0 batch requests, more robust Authorization header detection and argument normalization, and a connection test in the admin.
+* Admin dashboard and URL inspection improvements.
 
 = 1.6.1 =
 * Corrected Search Appearance export to use Google’s required two-step query; removed the unsupported Discover Generative AI device request; and built sitemap detail exports from the detailed Sitemaps.list response.
@@ -140,6 +147,9 @@ The optional MCP endpoint runs on the site's own WordPress REST API. When the ad
 * Expanded readme documentation for privacy and external services.
 
 == Upgrade Notice ==
+
+= 1.6.2 =
+Maintenance update: lighter upgrade routine, daily cleanup, more reliable event tracking with cached pages, and MCP batch request support.
 
 = 1.6.1 =
 Maintenance update with Search Appearance/sitemap export fixes, safe retry/backoff for transient errors, background URL Inspection via WP-Cron, improved Core Web Vitals diagnostics, and a refreshed admin dashboard.

@@ -25,6 +25,7 @@ class EACM_Index {
         add_action('wp_ajax_eacm_index_step', array($this, 'ajax_step'));
         add_action('wp_ajax_eacm_index_live', array($this, 'ajax_live'));
         add_action('wp_ajax_eacm_index_reset', array($this, 'ajax_reset'));
+        add_action('wp_ajax_eacm_index_export', array($this, 'ajax_export'));
         add_action('eacm_index_cron_process', array($this, 'cron_process'));
     }
 
@@ -461,10 +462,14 @@ class EACM_Index {
         if ($site === '') { return new WP_Error('eacm_gsc_site', 'آدرس Property در Search Console وارد نشده است.'); }
         $remaining_quota = self::DAILY_QUOTA_SAFE - $this->quota_used();
         if ($remaining_quota <= 0) { return array('processed' => 0, 'errors' => 0, 'quota_hit' => true, 'pending' => $this->pending_count($ttl_days, $only_new), 'message' => 'سهمیه روزانه URL Inspection (حدود ۲۰۰۰ در روز) تمام شده است؛ فردا ادامه دهید.'); }
-        if (get_transient('eacm_index_batch_lock')) {
+        $existing_lock = (int) get_option('eacm_index_batch_lock', 0);
+        if ($existing_lock > 0 && (time() - $existing_lock) < 180) {
             return array('processed' => 0, 'errors' => 0, 'quota_hit' => false, 'pending' => $this->pending_count($ttl_days, $only_new), 'quota_used_today' => $this->quota_used(), 'retryable' => false, 'busy' => true, 'message' => 'یک نوبت بررسی دیگر در حال اجراست؛ از اجرای هم‌زمان جلوگیری شد.');
         }
-        set_transient('eacm_index_batch_lock', 1, 6 * MINUTE_IN_SECONDS);
+        if ($existing_lock > 0) { delete_option('eacm_index_batch_lock'); }
+        if (!add_option('eacm_index_batch_lock', time(), '', 'no')) {
+            return array('processed' => 0, 'errors' => 0, 'quota_hit' => false, 'pending' => $this->pending_count($ttl_days, $only_new), 'quota_used_today' => $this->quota_used(), 'retryable' => false, 'busy' => true, 'message' => 'یک نوبت بررسی دیگر هم‌زمان آغاز شد؛ چند لحظه بعد ادامه دهید.');
+        }
         $limit = min($limit, $remaining_quota);
         $cutoff = gmdate('Y-m-d H:i:s', time() - $ttl_days * DAY_IN_SECONDS);
         // Older plugin versions stored a compact summary only. Re-inspect those rows once
@@ -475,6 +480,7 @@ class EACM_Index {
             : $wpdb->prepare("SELECT id, url FROM %i WHERE $where ORDER BY (inspection_json IS NULL OR inspection_json = '') DESC, (inspected_at IS NULL) DESC, in_sitemap DESC, id ASC LIMIT %d", $table, $cutoff, $limit);
         $rows = $wpdb->get_results($sql, ARRAY_A);
         $start = microtime(true); $processed = 0; $errors = 0; $quota_hit = false; $fatal = ''; $retryable = false;
+        try {
         foreach ((array) $rows as $row) {
             if ((microtime(true) - $start) > $time_budget) { break; }
             $result = $this->google->inspect_url($row['url'], $site);
@@ -500,7 +506,9 @@ class EACM_Index {
             $processed++; $this->quota_add(1);
             usleep(120000); // stay well below 600 queries / minute
         }
-        delete_transient('eacm_index_batch_lock');
+        } finally {
+            delete_option('eacm_index_batch_lock');
+        }
         $out = array('processed' => $processed, 'errors' => $errors, 'quota_hit' => $quota_hit, 'pending' => $this->pending_count($ttl_days, $only_new), 'quota_used_today' => $this->quota_used(), 'retryable' => $retryable);
         if ($fatal) { $out['message'] = $fatal; $out['fatal'] = true; }
         elseif ($quota_hit) { $out['message'] = 'سهمیه روزانه گوگل پر شد؛ بررسی فردا ادامه پیدا می‌کند.'; }
@@ -921,5 +929,130 @@ class EACM_Index {
         wp_clear_scheduled_hook('eacm_index_cron_process');
         $this->reset_queue();
         wp_send_json_success(array('message' => 'فهرست و نتایج بررسی پاک شد.'));
+    }
+
+    private function csv_cell_safe($value) {
+        $value = (string) $value;
+        if ($value !== '' && preg_match('/^[=+@\-\t\r]/', $value)) { $value = "'" . $value; }
+        return $value;
+    }
+
+    private function build_section_csv($section, $rich_filter = '') {
+        global $wpdb;
+        $table = self::table();
+        $section = sanitize_key($section);
+        $rich_filter = trim((string) $rich_filter);
+        $headers = array();
+        $rows = array();
+
+        if ($section === 'pages') {
+            $headers = array('url', 'source', 'in_sitemap', 'verdict', 'coverage_state', 'coverage_label_fa', 'page_fetch_state', 'robots_txt_state', 'indexing_state', 'google_canonical', 'user_canonical', 'canonical_mismatch', 'last_crawl_time', 'mobile_verdict', 'amp_verdict', 'rich_verdict', 'rich_errors', 'rich_warnings', 'inspected_at', 'error');
+            $data = $wpdb->get_results($wpdb->prepare("SELECT url, source, in_sitemap, verdict, coverage_state, page_fetch_state, robots_txt_state, indexing_state, google_canonical, user_canonical, last_crawl_time, mobile_verdict, amp_verdict, rich_verdict, rich_errors, rich_warnings, inspected_at, error FROM %i ORDER BY in_sitemap DESC, id ASC", $table), ARRAY_A);
+            foreach ((array) $data as $r) {
+                $r['coverage_label_fa'] = self::state_label($r['coverage_state']);
+                $r['canonical_mismatch'] = ($r['google_canonical'] !== '' && $r['user_canonical'] !== '' && $r['google_canonical'] !== $r['user_canonical']) ? 'yes' : 'no';
+                $rows[] = $r;
+            }
+        } elseif ($section === 'https') {
+            $headers = array('url', 'source', 'in_sitemap', 'verdict', 'coverage_state', 'google_canonical', 'user_canonical', 'issue');
+            $data = $wpdb->get_results($wpdb->prepare("SELECT url, source, in_sitemap, verdict, coverage_state, google_canonical, user_canonical FROM %i WHERE url LIKE %s OR google_canonical LIKE %s OR user_canonical LIKE %s ORDER BY id ASC", $table, 'http://%', 'http://%', 'http://%'), ARRAY_A);
+            foreach ((array) $data as $r) {
+                $issues = array();
+                if (stripos($r['url'], 'http://') === 0) { $issues[] = 'url_is_http'; }
+                if (stripos($r['google_canonical'], 'http://') === 0) { $issues[] = 'google_canonical_is_http'; }
+                if (stripos($r['user_canonical'], 'http://') === 0) { $issues[] = 'user_canonical_is_http'; }
+                $r['issue'] = implode('|', $issues);
+                $rows[] = $r;
+            }
+        } elseif ($section === 'canonical') {
+            $headers = array('url', 'in_sitemap', 'verdict', 'coverage_state', 'user_canonical', 'google_canonical', 'last_crawl_time');
+            $rows = (array) $wpdb->get_results($wpdb->prepare("SELECT url, in_sitemap, verdict, coverage_state, user_canonical, google_canonical, last_crawl_time FROM %i WHERE error = '' AND google_canonical <> '' AND user_canonical <> '' AND google_canonical <> user_canonical ORDER BY id ASC", $table), ARRAY_A);
+        } else {
+            // Rich results exports: all, product_snippets, merchant_listings, breadcrumbs, or custom rich_type
+            $headers = array('url', 'rich_type', 'item_name', 'status', 'severity', 'issue_message', 'rich_verdict', 'coverage_state');
+            $target = $rich_filter;
+            if ($section === 'product_snippets') { $target = 'Product snippets'; }
+            elseif ($section === 'merchant_listings') { $target = 'Merchant listings'; }
+            elseif ($section === 'breadcrumbs') { $target = 'Breadcrumbs'; }
+            $data = $wpdb->get_results($wpdb->prepare("SELECT url, rich_json, rich_verdict, coverage_state FROM %i WHERE rich_json <> '' AND error = '' ORDER BY id ASC", $table), ARRAY_A);
+            foreach ((array) $data as $r) {
+                $groups = json_decode($r['rich_json'], true);
+                if (!is_array($groups)) { continue; }
+                foreach ($groups as $g) {
+                    $type = isset($g['t']) ? (string) $g['t'] : 'Unknown';
+                    if ($target !== '' && stripos($type, $target) === false) { continue; }
+                    foreach ((array) (isset($g['items']) ? $g['items'] : array()) as $item) {
+                        $name = isset($item['n']) ? (string) $item['n'] : '';
+                        $issues = isset($item['i']) && is_array($item['i']) ? $item['i'] : array();
+                        if (!$issues) {
+                            $rows[] = array('url' => $r['url'], 'rich_type' => $type, 'item_name' => $name, 'status' => 'valid', 'severity' => '', 'issue_message' => '', 'rich_verdict' => $r['rich_verdict'], 'coverage_state' => $r['coverage_state']);
+                        } else {
+                            foreach ($issues as $issue) {
+                                $rows[] = array('url' => $r['url'], 'rich_type' => $type, 'item_name' => $name, 'status' => 'issue', 'severity' => isset($issue['s']) ? $issue['s'] : '', 'issue_message' => isset($issue['m']) ? $issue['m'] : '', 'rich_verdict' => $r['rich_verdict'], 'coverage_state' => $r['coverage_state']);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        $fp = fopen('php://memory', 'r+');
+        fwrite($fp, "\xEF\xBB\xBF");
+        fputcsv($fp, $headers, ',', '"', '\\');
+        foreach ($rows as $row) {
+            $line = array();
+            foreach ($headers as $h) {
+                $line[] = isset($row[$h]) ? $this->csv_cell_safe($row[$h]) : '';
+            }
+            fputcsv($fp, $line, ',', '"', '\\');
+        }
+        rewind($fp);
+        $csv = stream_get_contents($fp);
+        fclose($fp);
+        return $csv === false ? '' : $csv;
+    }
+
+    public function export_section_csv_string($section, $rich_filter = '') {
+        return $this->build_section_csv($section, $rich_filter);
+    }
+
+    public function ajax_export() {
+        if (!current_user_can('manage_options')) { wp_die('دسترسی غیرمجاز.', 403); }
+        check_admin_referer('eacm_index_export');
+        $section = isset($_GET['section']) && is_scalar($_GET['section']) ? sanitize_key(wp_unslash($_GET['section'])) : 'pages';
+        $rich_type = isset($_GET['rich_type']) && is_scalar($_GET['rich_type']) ? sanitize_text_field(wp_unslash($_GET['rich_type'])) : '';
+        $date_tag = gmdate('Ymd_Hi');
+
+        if ($section === 'zip') {
+            if (!class_exists('ZipArchive')) { wp_die('افزونه PHP ZipArchive روی هاست فعال نیست.', 400); }
+            $tmp = wp_tempnam('eacm_index_export_');
+            $zip = new ZipArchive();
+            if ($zip->open($tmp, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) { wp_die('ساخت ZIP ناموفق بود.', 500); }
+            $zip->addFromString('index_pages_full_analysis.csv', $this->build_section_csv('pages'));
+            $zip->addFromString('rich_results_all.csv', $this->build_section_csv('rich'));
+            $zip->addFromString('rich_product_snippets.csv', $this->build_section_csv('product_snippets'));
+            $zip->addFromString('rich_merchant_listings.csv', $this->build_section_csv('merchant_listings'));
+            $zip->addFromString('rich_breadcrumbs.csv', $this->build_section_csv('breadcrumbs'));
+            $zip->addFromString('https_issues_urls.csv', $this->build_section_csv('https'));
+            $zip->addFromString('canonical_mismatches.csv', $this->build_section_csv('canonical'));
+            $zip->addFromString('index_summary.json', wp_json_encode($this->summary(20), JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+            $zip->close();
+            nocache_headers();
+            header('Content-Type: application/zip');
+            header('Content-Disposition: attachment; filename="EACM_Index_Analysis_' . $date_tag . '.zip"');
+            header('Content-Length: ' . filesize($tmp));
+            readfile($tmp);
+            @unlink($tmp);
+            exit;
+        }
+
+        $csv = $this->build_section_csv($section, $rich_type);
+        $name = 'EACM_' . $section . ($rich_type !== '' ? '_' . sanitize_file_name($rich_type) : '') . '_' . $date_tag . '.csv';
+        nocache_headers();
+        header('Content-Type: text/csv; charset=UTF-8');
+        header('Content-Disposition: attachment; filename="' . sanitize_file_name($name) . '"');
+        header('Content-Length: ' . strlen($csv));
+        echo $csv;
+        exit;
     }
 }

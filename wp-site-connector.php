@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Eskandari Analytics Connector for MCP
  * Description: Connect Google Analytics 4, Search Console, and WordPress data to MCP clients.
- * Version: 1.6.1
+ * Version: 1.6.2
  * Author: Mohammad Amin Eskandari
  * Requires at least: 6.2
  * Requires PHP: 7.4
@@ -13,12 +13,12 @@
 
 if (!defined('ABSPATH')) { exit; }
 
-if (!defined('EACM_VERSION')) { define('EACM_VERSION', '1.6.1'); }
+if (!defined('EACM_VERSION')) { define('EACM_VERSION', '1.6.2'); }
 if (!defined('EACM_FILE')) { define('EACM_FILE', __FILE__); }
 if (!defined('EACM_DIR')) { define('EACM_DIR', plugin_dir_path(__FILE__)); }
 if (!defined('EACM_URL')) { define('EACM_URL', plugin_dir_url(__FILE__)); }
 if (!defined('EACM_OPTION')) { define('EACM_OPTION', 'eacm_settings'); }
-if (!defined('EACM_DB_VERSION')) { define('EACM_DB_VERSION', '1.6.0'); }
+if (!defined('EACM_DB_VERSION')) { define('EACM_DB_VERSION', '1.6.2'); }
 if (!defined('EACM_REST_NS')) { define('EACM_REST_NS', 'eacm/v1'); }
 if (!defined('EACM_LEGACY_REST_NS')) { define('EACM_LEGACY_REST_NS', 'epc/v1'); }
 if (!defined('EACM_PREVIOUS_REST_NS')) { define('EACM_PREVIOUS_REST_NS', 'site-connector/v1'); }
@@ -47,35 +47,41 @@ final class EACM_Plugin {
         require_once EACM_DIR . 'includes/class-eacm-admin.php';
         require_once EACM_DIR . 'includes/class-eacm-mcp.php';
 
-        $this->migrate_settings();
+        $this->maybe_upgrade();
         $this->google = new EACM_Google();
         $this->tracker = new EACM_Tracker();
         $this->index = new EACM_Index($this->google);
         $this->exporter = new EACM_Exporter($this->google, $this->index);
-        $this->admin = new EACM_Admin($this->google, $this->exporter, $this->index);
         $this->mcp = new EACM_Server($this->google, $this->index);
+        $this->admin = new EACM_Admin($this->google, $this->exporter, $this->index, $this->tracker, $this->mcp);
 
         add_action('rest_api_init', array($this->tracker, 'register_routes'));
         add_action('wp_enqueue_scripts', array($this->tracker, 'enqueue'));
         add_action('woocommerce_checkout_create_order', array($this->tracker, 'attach_attribution'), 20, 2);
         add_action('woocommerce_store_api_checkout_order_processed', array($this->tracker, 'attach_store_api_attribution'), 20, 1);
-        add_action('admin_notices', array($this, 'woocommerce_notice'));
+        add_action('eacm_daily_housekeeping', array($this, 'daily_housekeeping'));
+
+        if (!wp_next_scheduled('eacm_daily_housekeeping')) {
+            wp_schedule_event(time() + HOUR_IN_SECONDS, 'daily', 'eacm_daily_housekeeping');
+        }
     }
 
     /**
-     * Copy legacy settings and tables without deleting or modifying the originals.
-     * New values win if both the old and new options are present.
+     * Run settings/table migrations only when the plugin version or DB schema version changes.
+     * Avoids calling update_option() on every frontend/admin request.
      */
-    private function migrate_settings() {
-        $installed = get_option('eacm_plugin_version', get_option('epc_plugin_version', ''));
-        $current_settings = get_option(EACM_OPTION, null);
-        $tables_migrated = (bool) get_option('eacm_legacy_tables_migrated');
+    private function maybe_upgrade() {
+        $installed = get_option('eacm_plugin_version', '');
+        $db_installed = get_option('eacm_db_version', '');
+        $migrated = (bool) get_option('eacm_legacy_tables_migrated', 0);
 
-        if ($installed === EACM_VERSION && is_array($current_settings) && $tables_migrated) {
+        if ($installed === EACM_VERSION && $db_installed === EACM_DB_VERSION && $migrated) {
             return;
         }
 
         $legacy_settings = get_option('epc11_settings', null);
+        $current_settings = get_option(EACM_OPTION, null);
+
         if (is_array($legacy_settings)) {
             $settings = is_array($current_settings) ? array_merge($legacy_settings, $current_settings) : $legacy_settings;
         } else {
@@ -86,7 +92,8 @@ final class EACM_Plugin {
             'ga4_property_id' => '',
             'gsc_site_url' => home_url('/'),
             'google_client_id' => '',
-            'google_client_secret_enc' => '', 'google_api_key_enc' => '',
+            'google_client_secret_enc' => '',
+            'google_api_key_enc' => '',
             'google_refresh_token_enc' => '',
             'google_access_token_enc' => '',
             'google_token_expires' => 0,
@@ -108,17 +115,15 @@ final class EACM_Plugin {
             update_option(EACM_OPTION, $merged, false);
         }
 
-        if ($installed !== EACM_VERSION || !$tables_migrated) {
+        if ($db_installed !== EACM_DB_VERSION || !$migrated) {
             if (self::install_storage()) {
                 update_option('eacm_legacy_tables_migrated', 1, false);
+                update_option('eacm_db_version', EACM_DB_VERSION, false);
             }
         }
 
         if ($installed !== EACM_VERSION) {
             update_option('eacm_plugin_version', EACM_VERSION, false);
-        }
-        if (get_option('eacm_db_version') !== EACM_DB_VERSION) {
-            update_option('eacm_db_version', EACM_DB_VERSION, false);
         }
     }
 
@@ -134,6 +139,8 @@ final class EACM_Plugin {
         $events_sql = "CREATE TABLE $events (
             id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
             event_type varchar(64) NOT NULL,
+            interaction varchar(20) NOT NULL DEFAULT 'click',
+            element_label varchar(190) NOT NULL DEFAULT '',
             event_time datetime NOT NULL,
             event_date date NOT NULL,
             page_path text NOT NULL,
@@ -146,6 +153,7 @@ final class EACM_Plugin {
             PRIMARY KEY  (id),
             KEY event_date (event_date),
             KEY event_type (event_type),
+            KEY interaction (interaction),
             KEY product_id (product_id)
         ) $charset;";
         $logs_sql = "CREATE TABLE $logs (
@@ -197,20 +205,59 @@ final class EACM_Plugin {
         dbDelta($logs_sql);
         dbDelta($index_sql);
 
-        $legacy_events = $wpdb->prefix . 'epc_events';
-        $legacy_logs = $wpdb->prefix . 'epc_logs';
-        $events_exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($legacy_events)));
-        $logs_exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($legacy_logs)));
+        // Migrate legacy tables once using explicit column lists to avoid schema mismatch errors.
+        if (!get_option('eacm_legacy_tables_migrated', 0)) {
+            $legacy_events = $wpdb->prefix . 'epc_events';
+            $legacy_logs = $wpdb->prefix . 'epc_logs';
+            $events_exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($legacy_events)));
+            $logs_exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($legacy_logs)));
 
-        if ($events_exists === $legacy_events) {
-            $copied_events = $wpdb->query($wpdb->prepare("INSERT IGNORE INTO %i SELECT * FROM %i", $events, $legacy_events));
-            if (false === $copied_events) { return false; }
-        }
-        if ($logs_exists === $legacy_logs) {
-            $copied_logs = $wpdb->query($wpdb->prepare("INSERT IGNORE INTO %i SELECT * FROM %i", $logs, $legacy_logs));
-            if (false === $copied_logs) { return false; }
+            if ($events_exists === $legacy_events) {
+                $copied_events = $wpdb->query($wpdb->prepare(
+                    "INSERT IGNORE INTO %i (id, event_type, event_time, event_date, page_path, product_id, session_id, utm_source, utm_medium, utm_campaign, referrer_host)
+                     SELECT id, event_type, event_time, event_date, page_path, product_id, session_id, utm_source, utm_medium, utm_campaign, referrer_host FROM %i",
+                    $events,
+                    $legacy_events
+                ));
+                if (false === $copied_events) { return false; }
+            }
+            if ($logs_exists === $legacy_logs) {
+                $copied_logs = $wpdb->query($wpdb->prepare(
+                    "INSERT IGNORE INTO %i (id, source, status, message, created_at)
+                     SELECT id, source, status, message, created_at FROM %i",
+                    $logs,
+                    $legacy_logs
+                ));
+                if (false === $copied_logs) { return false; }
+            }
         }
         return true;
+    }
+
+    /** Daily cleanup for abandoned export temp directories and very old activity logs. */
+    public function daily_housekeeping() {
+        $uploads = wp_upload_dir();
+        if (!empty($uploads['basedir']) && is_dir($uploads['basedir'])) {
+            $base = realpath($uploads['basedir']);
+            if ($base) {
+                $entries = @glob(trailingslashit($base) . 'eacm-private-*');
+                if (is_array($entries)) {
+                    $cutoff = time() - DAY_IN_SECONDS;
+                    foreach ($entries as $entry) {
+                        $real = realpath($entry);
+                        if (!$real || !is_dir($real) || 0 !== strpos($real, trailingslashit($base))) { continue; }
+                        if (@filemtime($real) < $cutoff) {
+                            $this->exporter->cleanup_directory($real);
+                        }
+                    }
+                }
+            }
+        }
+
+        global $wpdb;
+        $logs_table = $wpdb->prefix . 'eacm_logs';
+        $cutoff_date = gmdate('Y-m-d H:i:s', time() - 90 * DAY_IN_SECONDS);
+        $wpdb->query($wpdb->prepare('DELETE FROM %i WHERE created_at < %s', $logs_table, $cutoff_date));
     }
 
     public static function activate() {
@@ -231,21 +278,18 @@ final class EACM_Plugin {
         update_option(EACM_OPTION, array_merge($defaults, $settings), false);
         if (self::install_storage()) {
             update_option('eacm_legacy_tables_migrated', 1, false);
+            update_option('eacm_db_version', EACM_DB_VERSION, false);
         }
         update_option('eacm_plugin_version', EACM_VERSION, false);
-        update_option('eacm_db_version', EACM_DB_VERSION, false);
+        if (!wp_next_scheduled('eacm_daily_housekeeping')) {
+            wp_schedule_event(time() + HOUR_IN_SECONDS, 'daily', 'eacm_daily_housekeeping');
+        }
     }
 
     public static function deactivate() {
         wp_clear_scheduled_hook('eacm_daily_housekeeping');
         wp_clear_scheduled_hook('epc_daily_housekeeping');
         wp_clear_scheduled_hook('eacm_index_cron_process');
-    }
-
-    public function woocommerce_notice() {
-        if (!current_user_can('manage_options') || class_exists('WooCommerce')) { return; }
-        if (!isset($_GET['page']) || !is_scalar($_GET['page']) || sanitize_key(wp_unslash($_GET['page'])) !== EACM_ADMIN_PAGE) { return; }
-        echo '<div class="notice notice-info"><p><strong>Eskandari Analytics Connector for MCP:</strong> امکانات عمومی سایت، محتوا، MCP و اتصال‌های گوگل فعال هستند؛ گزارش محصولات و سفارش‌ها فقط با نصب و فعال‌بودن WooCommerce در دسترس خواهد بود.</p></div>';
     }
 }
 
@@ -260,7 +304,7 @@ add_filter('wp_consent_api_registered_' . plugin_basename(__FILE__), '__return_t
 function eacm_add_privacy_policy_content() {
     if (!function_exists('wp_add_privacy_policy_content')) { return; }
 
-    $content = '<p>Eskandari Analytics Connector for MCP keeps analytics event records in this WordPress site\'s database. When event tracking is enabled by an administrator and the visitor has allowed the statistics category through WP Consent API, the plugin may record event type, date and time, page path, product ID, a random session identifier, referring domain, and UTM campaign parameters.</p>';
+    $content = '<p>Eskandari Analytics Connector for MCP keeps analytics event records in this WordPress site\'s database. When event tracking is enabled by an administrator and the visitor has allowed the statistics category through WP Consent API, the plugin may record event type, interaction type (click or impression), element label, date and time, page path, product ID, a random session identifier, referring domain, and UTM campaign parameters.</p>';
     $content .= '<p>The optional tracking features use the first-party cookies <code>eacm_sid</code> and <code>eacm_attribution</code>, which may remain in the visitor\'s browser for up to 30 days. If WooCommerce attribution is enabled, attribution values may also be stored as order metadata.</p>';
     $content .= '<p>Event and attribution records are stored on this site and are not sent to the plugin author. The site owner is responsible for choosing an appropriate retention period and explaining this processing to visitors.</p>';
     $content .= '<p>If an administrator configures Google Analytics 4 or Google Search Console, the plugin communicates with Google OAuth and reporting APIs. Google\'s privacy information is available at <a href="https://policies.google.com/privacy">Google Privacy Policy</a>.</p>';

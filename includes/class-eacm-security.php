@@ -3,6 +3,9 @@ if (!defined('ABSPATH')) { exit; }
 
 class EACM_Security {
     public static function key() {
+        if (defined('EACM_ENCRYPTION_KEY') && is_string(EACM_ENCRYPTION_KEY) && EACM_ENCRYPTION_KEY !== '') {
+            return hash('sha256', EACM_ENCRYPTION_KEY, true);
+        }
         $base = (defined('AUTH_KEY') ? AUTH_KEY : wp_salt('auth')) . '|' . (defined('SECURE_AUTH_KEY') ? SECURE_AUTH_KEY : wp_salt('secure_auth')) . '|' . wp_salt('nonce');
         return hash('sha256', $base, true);
     }
